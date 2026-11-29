@@ -1,21 +1,23 @@
-"""Discover, verify, and select ADB TV inputs; related: config_flow.py and app_tools.py."""
+"""Control ADB TV inputs and shutdown; related: config_flow.py and app_tools.py."""
 
 import asyncio
 import re
+import shlex
 from xml.etree import ElementTree
 
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 TV_INPUT_DUMP = "dumpsys tv_input"
-READ_INPUT_MENU = (
+_DUMP_TV_UI = (
     "ui_file=$(mktemp /data/local/tmp/assist-google-tv.XXXXXX) || exit; "
-    "trap 'rm -f \"$ui_file\"' EXIT; uiautomator dump \"$ui_file\" >/dev/null && cat \"$ui_file\""
+    "trap 'rm -f \"$ui_file\"' EXIT; uiautomator dump \"$ui_file\" >/dev/null"
 )
-SHUTDOWN_COMMAND = (
-    "command -v nohup >/dev/null && svc power help 2>&1 | grep -q 'svc power shutdown' || exit 1; "
-    "nohup sh -c 'sleep 2; svc power shutdown' </dev/null >/dev/null 2>&1 & "
-    "printf 'shutdown_scheduled\\n'"
-)
+READ_INPUT_MENU = f'{_DUMP_TV_UI} && cat "$ui_file"'
+_SHUTDOWN_PROMPTS = {
+    "종료하시겠습니까?": "확인",
+    "Do you want to shut down?": "OK",
+    "Your Android TV device will shut down.": "OK",
+}
 
 
 async def async_adb_output(hass, entity_id: str, command: str, context=None) -> str:
@@ -40,6 +42,55 @@ async def async_adb_keys(hass, entity_id: str, context, *keys: str) -> None:
     output = await async_adb_output(hass, entity_id, f"{command} && printf 'ok\\n'", context)
     if output.strip() != "ok":
         raise HomeAssistantError("Android TV did not accept the requested key input")
+
+
+def _parse_ui(output: str) -> ElementTree.Element | None:
+    xml = re.search(r"<hierarchy\b.*?</hierarchy>", output, re.DOTALL)
+    if xml:
+        try:
+            return ElementTree.fromstring(xml[0])
+        except ElementTree.ParseError:
+            pass
+    return None
+
+
+# Verify Android's power-off dialog twice before pressing OK; related: app_tools.py and test_service_only.py.
+async def async_shutdown_tv(hass, entity_id: str, context) -> None:
+    """Open the power-off dialog and confirm only its focused positive button."""
+    screen = await async_adb_output(
+        hass, entity_id, f"input keyevent --longpress KEYCODE_POWER && {READ_INPUT_MENU}", context,
+    )
+    root = _parse_ui(screen)
+    if root is None:
+        raise ServiceValidationError("Could not read the Android TV shutdown dialog")
+    message = root.find(".//node[@resource-id='android:id/message'][@package='android']")
+    button = root.find(
+        ".//node[@resource-id='android:id/button1'][@package='android']"
+        "[@clickable='true'][@enabled='true'][@focused='true']"
+    )
+    prompt = message.get("text", "") if message is not None else ""
+    label = _SHUTDOWN_PROMPTS.get(prompt)
+    if not label or button is None or button.get("text") != label:
+        raise ServiceValidationError("The Android TV shutdown confirmation is not focused")
+
+    message_pattern = (
+        rf'<node[^>]* text="{re.escape(prompt)}"[^>]* resource-id="android:id/message"'
+        r'[^>]* package="android"'
+    )
+    button_pattern = (
+        rf'<node[^>]* text="{re.escape(label)}"[^>]* resource-id="android:id/button1"'
+        r'[^>]* package="android"[^>]* clickable="true"[^>]* enabled="true"[^>]* focused="true"'
+    )
+    # Keep the second UI check and the keypress in one shell call so a changed dialog is not accepted.
+    command = (
+        f'{_DUMP_TV_UI} && grep -Eq {shlex.quote(message_pattern)} "$ui_file"'
+        f' && grep -Eq {shlex.quote(button_pattern)} "$ui_file"'
+        " && input keyevent KEYCODE_DPAD_CENTER && printf 'shutdown_dialog_confirmed\\n'"
+        " || printf 'shutdown_dialog_not_confirmed\\n'"
+    )
+    output = await async_adb_output(hass, entity_id, command, context)
+    if output.strip() != "shutdown_dialog_confirmed":
+        raise ServiceValidationError("The Android TV shutdown dialog changed before confirmation")
 
 
 def normalize_input_name(value: str) -> str:
@@ -97,12 +148,8 @@ def _row_input(row: ElementTree.Element) -> str:
 
 def _menu_position(output: str, target: str) -> tuple[str, int] | None:
     """Find the input row and the direction to reach it in the visible menu."""
-    xml = re.search(r"<hierarchy\b.*?</hierarchy>", output, re.DOTALL)
-    if not xml:
-        return None
-    try:
-        root = ElementTree.fromstring(xml[0])
-    except ElementTree.ParseError:
+    root = _parse_ui(output)
+    if root is None:
         return None
     focused = root.find(".//node[@focused='true']")
     for parent in root.iter("node"):
