@@ -8,6 +8,8 @@ LICENSE
 custom_components/assist_google_tv/THIRD_PARTY_NOTICES.md
 README.md
 README.ko.md
+docs/user-guide.md
+docs/user-guide.ko.md
 CHANGELOG.md
 .github/ISSUE_TEMPLATE/01-bug.yml
 .github/ISSUE_TEMPLATE/02-feature.yml

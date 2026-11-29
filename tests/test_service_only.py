@@ -462,15 +462,28 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("DPAD_CENTER" in invocation.args[2]["command"]
                              for invocation in self.hass.services.async_call.await_args_list))
 
+    @staticmethod
+    def _shutdown_dialog(prompt="종료하시겠습니까?", button="확인", focused=True, package="android"):
+        return (
+            '<hierarchy><node>'
+            f'<node text="{prompt}" resource-id="android:id/message" package="android" />'
+            f'<node text="{button}" resource-id="android:id/button1" package="{package}" '
+            f'clickable="true" enabled="true" focused="{str(focused).lower()}" />'
+            '</node></hierarchy>'
+        )
+
     async def test_adb_standby_and_full_shutdown_send_distinct_commands(self):
-        from custom_components.assist_google_tv.adb_tv import SHUTDOWN_COMMAND
         from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
 
         context = self._llm_context()
         self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
         api = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
         tools = {tool.name: tool for tool in api.tools}
-        self.hass.services.async_call.side_effect = [{"adb_response": "ok"}, {"adb_response": "shutdown_scheduled"}]
+        self.hass.services.async_call.side_effect = [
+            {"adb_response": "ok"},
+            {"adb_response": self._shutdown_dialog()},
+            {"adb_response": "shutdown_dialog_confirmed"},
+        ]
         standby = await tools["assist_google_tv__turn_off_tv"].async_call(
             self.hass, SimpleNamespace(tool_args={}), context,
         )
@@ -480,7 +493,42 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(standby.data["status"], "standby_requested")
         self.assertEqual(shutdown.data["status"], "shutdown_requested")
         commands = [invocation.args[2]["command"] for invocation in self.hass.services.async_call.await_args_list]
-        self.assertEqual(commands, ["input keyevent KEYCODE_SLEEP && printf 'ok\\n'", SHUTDOWN_COMMAND])
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(commands[0], "input keyevent KEYCODE_SLEEP && printf 'ok\\n'")
+        self.assertTrue(commands[1].startswith("input keyevent --longpress KEYCODE_POWER"))
+        self.assertNotIn("DPAD_CENTER", commands[1])
+        self.assertLess(commands[2].index("android:id/button1"), commands[2].index("KEYCODE_DPAD_CENTER"))
+        self.assertIn('focused="true"', commands[2])
+
+    async def test_adb_shutdown_does_not_confirm_an_unverified_dialog(self):
+        from custom_components.assist_google_tv.adb_tv import async_shutdown_tv
+
+        for screen in (
+            self._shutdown_dialog(prompt="다시 시작하시겠습니까?"),
+            self._shutdown_dialog(focused=False),
+            self._shutdown_dialog(button="취소"),
+            self._shutdown_dialog(package="com.example.tv"),
+            "<hierarchy><node></hierarchy>",
+        ):
+            with self.subTest(screen=screen):
+                self.hass.services.async_call.reset_mock()
+                self.hass.services.async_call.return_value = {"adb_response": screen}
+                with self.assertRaises(HAError):
+                    await async_shutdown_tv(self.hass, "media_player.tv", None)
+                self.hass.services.async_call.assert_awaited_once()
+                command = self.hass.services.async_call.await_args.args[2]["command"]
+                self.assertNotIn("DPAD_CENTER", command)
+
+    async def test_adb_shutdown_reports_a_dialog_change_during_the_final_check(self):
+        from custom_components.assist_google_tv.adb_tv import async_shutdown_tv
+
+        self.hass.services.async_call.side_effect = [
+            {"adb_response": self._shutdown_dialog(prompt="Your Android TV device will shut down.", button="OK")},
+            {"adb_response": "shutdown_dialog_not_confirmed"},
+        ]
+        with self.assertRaisesRegex(HAError, "dialog changed"):
+            await async_shutdown_tv(self.hass, "media_player.tv", None)
+        self.assertEqual(self.hass.services.async_call.await_count, 2)
 
     async def test_adb_options_discover_and_save_the_broadcast_input(self):
         context = self._llm_context()

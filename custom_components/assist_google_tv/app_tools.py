@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import llm
 
-from .adb_tv import SHUTDOWN_COMMAND, async_adb_keys, async_adb_output, async_switch_input, normalize_input_name
+from .adb_tv import async_adb_keys, async_shutdown_tv, async_switch_input, normalize_input_name
 from .const import CONF_LIVE_TV_INPUT, CONF_TV_APPS, CONF_TV_ENTITY_ID, CONF_TV_METHOD, DOMAIN
 from .services import _async_dismiss_screensaver
 
@@ -306,9 +306,7 @@ class GoogleTVShutdownTool(GoogleTVADBTool):
         annotations = llm.ToolAnnotations(read_only=False, destructive=True, idempotent=True, open_world=False)
 
     async def _async_execute(self, hass, entity_id, context, settings, args):
-        output = await async_adb_output(hass, entity_id, SHUTDOWN_COMMAND, context)
-        if output.strip() != "shutdown_scheduled":
-            raise ServiceValidationError("Android TV did not accept the shutdown request")
+        await async_shutdown_tv(hass, entity_id, context)
         return {"status": "shutdown_requested"}
 
 
@@ -334,13 +332,10 @@ class GoogleTVAppsAPI(llm.API):
             # Tool descriptions and app enums carry routing rules; related: tests/test_service_only.py.
             prompt = "A successful response confirms only that a request was sent."
             if method == "adb":
-                prompt += " Never turn off the TV to close an app."
                 tools.extend(tool(self._entry, self._adb_lock) for tool in (
                     GoogleTVInputTool, GoogleTVTurnOffTool, GoogleTVShutdownTool,
                 ))
                 prompt += (
-                    " For ADB, use select_input for an explicit input or live_tv for broadcast. "
-                    "Use turn_off_tv for ordinary power-off requests. Use shutdown_tv only for an "
-                    "explicit request to shut down completely. Input selection verifies the active input."
+                    " Never turn off the TV to close an app. Input selection verifies the active input."
                 )
         return llm.APIInstance(api=self, api_prompt=prompt, llm_context=llm_context, tools=tools)

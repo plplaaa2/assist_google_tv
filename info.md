@@ -17,4 +17,4 @@ Control Google TV with Home Assistant Assist. Search and play YouTube videos, op
 - Google Cast and/or Android TV Remote, depending on the selected playback mode.
 - Android Debug Bridge (ADB) for TV input switching and power control.
 
-See [README](README.md) for installation and examples.
+[Installation](README.md#install) · [User guide](docs/user-guide.md) · [한국어 가이드](docs/user-guide.ko.md)
