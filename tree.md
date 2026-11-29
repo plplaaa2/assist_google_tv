@@ -33,9 +33,7 @@ custom_components/assist_google_tv/services.yaml
 custom_components/assist_google_tv/translations/en.json
 custom_components/assist_google_tv/translations/ko.json
 hacs.json
-icon.png
 info.md
-logo.png
 tests/test_service_only.py
 tree.md
 validate_syntax.py
@@ -44,3 +42,4 @@ validate_syntax.py
 JSONL development documents such as `changelog.jsonl` and `caution.jsonl` are kept locally.
 
 servers/ contains only Git metadata and is outside the integration runtime.
+
