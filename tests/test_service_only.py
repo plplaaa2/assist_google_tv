@@ -530,6 +530,73 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await async_shutdown_tv(self.hass, "media_player.tv", None)
         self.assertEqual(self.hass.services.async_call.await_count, 2)
 
+    # Simulate requests from separate Assist runs; related: app_tools.py.
+    async def test_adb_shutdown_coalesces_overlapping_assist_requests(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
+
+        first_context = self._llm_context()
+        second_context = SimpleNamespace(assistant="conversation", context=object())
+        self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
+        provider = GoogleTVAppsAPI(self.hass, self.entry)
+        first_instance = await provider.async_get_api_instance(first_context)
+        second_instance = await provider.async_get_api_instance(second_context)
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def adb_reply(_domain, _service, data, **_kwargs):
+            if "--longpress KEYCODE_POWER" in data["command"]:
+                started.set()
+                await finish.wait()
+                return {"adb_response": self._shutdown_dialog()}
+            self.assertIn("KEYCODE_DPAD_CENTER", data["command"])
+            self.states["media_player.tv"].state = "unavailable"
+            return {"adb_response": "shutdown_dialog_confirmed"}
+
+        self.hass.services.async_call.side_effect = adb_reply
+        tool_input = SimpleNamespace(tool_args={})
+        first = asyncio.create_task(first_instance.tools[-1].async_call(self.hass, tool_input, first_context))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        second = asyncio.create_task(second_instance.tools[-1].async_call(self.hass, tool_input, second_context))
+        await asyncio.sleep(0)
+        finish.set()
+        accepted, duplicate = await asyncio.gather(first, second)
+        self.assertEqual(accepted.data["status"], "shutdown_requested")
+        self.assertEqual(duplicate.data, {"status": "shutdown_already_requested", "entity_id": "media_player.tv"})
+        self.assertEqual(self.hass.services.async_call.await_count, 2)
+
+        self.states["media_player.tv"].state = "idle"
+        fresh = await first_instance.tools[-1].async_call(self.hass, tool_input, first_context)
+        self.assertEqual(fresh.data["status"], "shutdown_requested")
+        self.assertEqual(self.hass.services.async_call.await_count, 4)
+
+    async def test_adb_shutdown_does_not_coalesce_after_a_failed_attempt(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
+
+        context = self._llm_context()
+        self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
+        instance = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
+        tool = instance.tools[-1]
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def attempt(_hass, _entity_id, _context):
+            if not started.is_set():
+                started.set()
+                await finish.wait()
+                raise HAError("The first ADB command failed")
+
+        with patch("custom_components.assist_google_tv.app_tools.async_shutdown_tv", side_effect=attempt) as shutdown:
+            tool_input = SimpleNamespace(tool_args={})
+            first = asyncio.create_task(tool.async_call(self.hass, tool_input, context))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            second = asyncio.create_task(tool.async_call(self.hass, tool_input, context))
+            await asyncio.sleep(0)
+            finish.set()
+            failed, retry = await asyncio.gather(first, second, return_exceptions=True)
+        self.assertIsInstance(failed, HAError)
+        self.assertEqual(retry.data["status"], "shutdown_requested")
+        self.assertEqual(shutdown.await_count, 2)
+
     async def test_adb_options_discover_and_save_the_broadcast_input(self):
         context = self._llm_context()
         options = flows.YouTubeOptionsFlowHandler(self.entry)
