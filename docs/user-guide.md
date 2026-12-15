@@ -99,6 +99,10 @@ data:
 
 Saved playlists belong to Home Assistant and persist across restarts. Saving to an existing playlist adds the supplied videos. These playlist management actions run from Home Assistant.
 
+Use English letters and digits with optional single underscores between words, as in `my_music`. Both `My Music` and `my-music` are stored as `my_music`. IDs with leading, trailing, or repeated underscores are rejected.
+
+On startup, the integration repairs older IDs by trimming outer underscores and collapsing repeated underscores. It uses `recovered` for empty names and adds suffixes such as `_2` or `_3` to keep playlists separate when names collide. If a repair warning appears, run `assist_google_tv.youtube_playlist_list` without arguments to find the new IDs and update any affected automations.
+
 ```yaml
 action: assist_google_tv.youtube_playlist_save
 data:

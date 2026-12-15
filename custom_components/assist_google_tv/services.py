@@ -26,7 +26,7 @@ from .const import (
     PLAYBACK_MODE_APP_LINKS, PLAYBACK_MODE_CAST, PLAYBACK_MODE_SMARTTUBE,
     PLAYBACK_MODE_CAST_FALLBACK,
 )
-from .playlist_store import DATA_PLAYLIST_STORE, PLAYLIST_ENTITY_PREFIX
+from .playlist_store import DATA_PLAYLIST_STORE, PLAYLIST_ENTITY_PREFIX, valid_playlist_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,11 +42,19 @@ def _get_api_key(hass: HomeAssistant) -> Optional[str]:
     return None
 
 
+# Keep existing single-separator aliases and reject ambiguous IDs; related: playlist_store.py, services.yaml.
 def _sanitize_entity_id(playlist_id: str) -> Optional[str]:
     """Sanitize playlist_id for use as an HA entity ID."""
-    # Use valid HA object IDs; related: service playlist save/delete actions.
     sanitized = re.sub(r"[^a-z0-9_]", "_", playlist_id.strip().lower())
-    return sanitized if sanitized.strip("_") else None
+    return sanitized if valid_playlist_id(sanitized) else None
+
+
+# Apply the same validation to all local playlist actions; related: playlist_store.py, tests/test_service_only.py.
+def _require_playlist_id(value: str) -> str:
+    playlist_id = _sanitize_entity_id(value)
+    if not playlist_id:
+        raise ServiceValidationError("Use letters A-Z, digits and single separators between words, e.g. my_music")
+    return playlist_id
 
 
 # ──────────────────────────── REST API Handlers (HTTP Endpoints) ────────────
@@ -903,9 +911,7 @@ def _normalize_video_ids(value):
 async def async_playlist_save_service(hass: HomeAssistant, call: ServiceCall):
     """Merge videos into a persistent HA playlist, without modifying YouTube."""
     _require_api_key(hass)
-    playlist_id = _sanitize_entity_id(call.data["playlist_id"])
-    if not playlist_id:
-        raise ServiceValidationError("Playlist ID cannot be empty")
+    playlist_id = _require_playlist_id(call.data["playlist_id"])
     video_ids = call.data["video_ids"]
     video_infos = []
     for offset in range(0, len(video_ids), 50):
@@ -931,9 +937,7 @@ async def async_playlist_save_service(hass: HomeAssistant, call: ServiceCall):
 async def async_playlist_delete_service(hass: HomeAssistant, call: ServiceCall):
     """Delete a persistent HA playlist, without modifying YouTube."""
     _require_api_key(hass)
-    playlist_id = _sanitize_entity_id(call.data["id"])
-    if not playlist_id:
-        raise ServiceValidationError("Playlist ID cannot be empty")
+    playlist_id = _require_playlist_id(call.data["id"])
     # Persist deletion before removing state; related: playlist_store.py.
     playlists = hass.data.get(DOMAIN, {}).get(DATA_PLAYLIST_STORE)
     if playlists is None:
@@ -953,9 +957,7 @@ async def async_playlist_list_service(hass: HomeAssistant, call: ServiceCall):
             {"playlist_id": name, "video_count": len(videos)}
             for name, videos in snapshot.items()
         ]}
-    playlist_id = _sanitize_entity_id(playlist_id)
-    if not playlist_id:
-        raise ServiceValidationError("Playlist ID cannot be empty")
+    playlist_id = _require_playlist_id(playlist_id)
     videos = snapshot.get(playlist_id)
     if videos is None:
         raise ServiceValidationError("Playlist not found")
@@ -977,9 +979,7 @@ async def async_playlist_list_service(hass: HomeAssistant, call: ServiceCall):
 
 async def async_playlist_play_service(hass: HomeAssistant, call: ServiceCall):
     """Play all stored videos in order using the YouTube queue; related: playlist_store.py."""
-    playlist_id = _sanitize_entity_id(call.data["playlist_id"])
-    if not playlist_id:
-        raise ServiceValidationError("Playlist ID cannot be empty")
+    playlist_id = _require_playlist_id(call.data["playlist_id"])
     playlists = hass.data.get(DOMAIN, {}).get(DATA_PLAYLIST_STORE)
     if playlists is None:
         raise ServiceValidationError("Playlist storage is not configured")

@@ -99,6 +99,10 @@ data:
 
 재생목록은 Home Assistant에 저장되며 재시작 후에도 유지됩니다. 기존 재생목록 ID로 저장하면 지정한 영상이 추가됩니다. 재생목록 관리는 Home Assistant 액션을 사용합니다.
 
+ID는 `my_music`처럼 영문자와 숫자를 사용하고 단어 사이에 밑줄을 하나씩 넣을 수 있습니다. `My Music`과 `my-music`은 모두 `my_music`으로 저장됩니다. 앞뒤에 밑줄이 있거나 밑줄이 연속되는 ID는 사용할 수 없습니다.
+
+통합을 불러올 때 기존 ID의 앞뒤 밑줄을 제거하고 연속된 밑줄을 하나로 줄입니다. 이름이 비면 `recovered`를 사용하고, 이미 있는 이름과 겹치면 `_2`, `_3` 등을 붙여 목록을 따로 보존합니다. 복구 경고가 표시되면 `assist_google_tv.youtube_playlist_list`를 인수 없이 실행해 새 ID를 확인하고 관련 자동화에 반영하세요.
+
 ```yaml
 action: assist_google_tv.youtube_playlist_save
 data:

@@ -1204,6 +1204,37 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.services.invoke("youtube_playlist_delete", {"id": "my-list"})
         self.assertFalse(self.states)
 
+    # Reject ambiguous IDs before metadata requests or mutations; related: services.py and playlist_store.py.
+    async def test_playlist_invalid_ids_cannot_modify_other_playlists(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        await repo.async_merge("music", [{"videoId": "dQw4w9WgXcQ"}])
+        before = repo.store.path.read_bytes()
+        with patch.object(services, "_async_youtube_request", AsyncMock(return_value={"items": []})) as lookup:
+            for name in ("music!", "music_", "_music", "my__music", "my  music", "___", " "):
+                with self.subTest(name=name), self.assertRaises(HAError):
+                    await self.hass.services.invoke("youtube_playlist_save", {
+                        "playlist_id": name, "video_ids": ["jNQXAC9IVRw"],
+                    })
+            lookup.assert_not_awaited()
+        for action, data in (
+            ("youtube_playlist_delete", {"id": "music!"}),
+            ("youtube_playlist_list", {"playlist_id": "music!"}),
+            ("youtube_playlist_play", {"playlist_id": "music!", "entity_id": "media_player.tv"}),
+        ):
+            with self.subTest(action=action), self.assertRaises(HAError):
+                await self.hass.services.invoke(action, data)
+        self.assertEqual(repo.store.path.read_bytes(), before)
+        self.assertEqual(set(self.states), {"youtube_content_search.playlist_music"})
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_playlist_store_rejects_invalid_ids_before_write(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        for name in ("bad_", "_bad", "bad__name", "Bad", "bad-name", ""):
+            with self.subTest(name=name), self.assertRaises(HAError):
+                await repo.async_merge(name, [{"videoId": "dQw4w9WgXcQ"}])
+        self.assertFalse(repo.store.path.exists())
+        self.assertFalse(self.states)
+
     async def test_playlist_state_id_is_valid_for_rescene(self):
         with patch.object(services, "_async_youtube_request", AsyncMock(return_value={"items": []})):
             await self.hass.services.invoke(
@@ -1492,9 +1523,61 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "dQw4w9WgXcQ",
         )
 
+    # Restore old IDs without overwriting valid IDs or changing video order; related: playlist_store.py.
+    async def test_playlist_id_recovery_preserves_collisions_and_survives_restart(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        first = {"videoId": "dQw4w9WgXcQ", "title": "First"}
+        second = {"videoId": "jNQXAC9IVRw", "title": "Second"}
+        await repo.store.async_save({"playlists": {
+            "music_": [second, first], "_music": [first, second], "music": [first],
+            "music_2": [second], "my__list": [first], "___": [],
+        }})
+        await self._restart()
+        expected = {
+            "music_3": [second, first], "music_4": [first, second], "music": [first],
+            "music_2": [second], "my_list": [first], "recovered": [],
+        }
+        self.assertEqual(await repo.store.async_load(), {"playlists": expected})
+        self.assertEqual(set(self.states), {playlist_store.PLAYLIST_ENTITY_PREFIX + name for name in expected})
+        for name, videos in expected.items():
+            self.assertEqual(json.loads(self.states[playlist_store.PLAYLIST_ENTITY_PREFIX + name].attributes["data"]), videos)
+        with patch.object(FileStore, "async_save", AsyncMock()) as save:
+            await self._restart()
+            save.assert_not_awaited()
+        details = await self.hass.services.invoke("youtube_playlist_list", {"playlist_id": "music_3"})
+        self.assertEqual([v["title"] for v in details["videos"]], ["Second", "First"])
+        await self.hass.services.invoke("youtube_playlist_delete", {"id": "music_3"})
+        await self._restart()
+        del expected["music_3"]
+        self.assertEqual(await repo.store.async_load(), {"playlists": expected})
+
+    async def test_playlist_id_recovery_on_legacy_import(self):
+        await integration.async_unload_entry(self.hass, self.entry)
+        for name, video in (("_music", "dQw4w9WgXcQ"), ("music", "jNQXAC9IVRw")):
+            self.hass.states.async_set("youtube_content_search._playlist_" + name, "on", {
+                "data": json.dumps([{"videoId": video}]),
+            })
+        await integration.async_setup_entry(self.hass, self.entry)
+        self.assertEqual(set(self.states), {"youtube_content_search.playlist_music", "youtube_content_search.playlist_music_2"})
+        await self._restart()
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        self.assertEqual(await repo.async_snapshot(), {
+            "music": [{"videoId": "jNQXAC9IVRw"}], "music_2": [{"videoId": "dQw4w9WgXcQ"}],
+        })
+
+    async def test_playlist_id_recovery_failed_write_does_not_publish(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        original = {"playlists": {"music_": [{"videoId": "dQw4w9WgXcQ"}]}}
+        await repo.store.async_save(original)
+        with patch.object(FileStore, "async_save", AsyncMock()):
+            with self.assertRaises(HAError):
+                await self._restart()
+        self.assertEqual(await repo.store.async_load(), original)
+        self.assertFalse(self.states)
+
     async def test_invalid_storage_not_overwritten(self):
         repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
-        await repo.store.async_save({"playlists": {"music": "invalid"}})
+        await repo.store.async_save({"playlists": {"needs_repair_": [], "music": "invalid"}})
         before = repo.store.path.read_bytes()
         with self.assertRaises(HAError):
             await self._restart()

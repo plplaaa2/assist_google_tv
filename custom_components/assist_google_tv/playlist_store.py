@@ -18,6 +18,36 @@ _ENTITY_PREFIX = PLAYLIST_ENTITY_PREFIX
 _OLD_ENTITY_PREFIX = f"{LEGACY_DOMAIN}._playlist_"
 
 
+# Keep the playlist_ prefix and the ID together valid for HA; related: services.py, tests/test_service_only.py.
+def valid_playlist_id(name: str) -> bool:
+    """Allow lowercase ASCII words and numbers separated by single underscores."""
+    return isinstance(name, str) and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", name) is not None
+
+
+# Reserve all existing IDs before repairing legacy separators; related: __init__.py, services.py.
+def _restore_playlists(entries):
+    """Keep each validated video list intact, including colliding legacy names."""
+    reserved = {name for name, _ in entries}
+    restored = {}
+    next_suffix = {}
+    renamed = 0
+    for name, videos in entries:
+        if valid_playlist_id(name) and name not in restored:
+            restored[name] = videos
+            continue
+        base = re.sub(r"_+", "_", name).strip("_") or "recovered"
+        candidate = base
+        suffix = next_suffix.get(base, 2)
+        while candidate in reserved:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        next_suffix[base] = suffix
+        reserved.add(candidate)
+        restored[candidate] = videos
+        renamed += 1
+    return restored, renamed
+
+
 class PlaylistStore:
     """Serialize durable mutations and expose playlists through existing HA states."""
 
@@ -45,23 +75,22 @@ class PlaylistStore:
                 raise HomeAssistantError("Invalid playlist storage; restore from backup")
         return deepcopy(playlists)
 
-    # Restore persisted data first; import legacy states only when no store exists.
+    # Validate all stored videos before repairing IDs or publishing states; related: __init__.py, tests/test_service_only.py.
     async def async_load(self):
         async with self.lock:
             data = await self.store.async_load()
+            old_state_ids = []
             if data is not None:
                 if not isinstance(data, dict) or "playlists" not in data:
                     raise HomeAssistantError("Invalid playlist storage; restore from backup")
-                playlists = self._validate(data["playlists"])
+                entries = list(self._validate(data["playlists"]).items())
             else:
-                playlists = {}
-                old_state_ids = []
+                entries = []
                 for state in self.hass.states.async_all():
                     if state.entity_id.startswith(_ENTITY_PREFIX):
                         prefix = _ENTITY_PREFIX
                     elif state.entity_id.startswith(_OLD_ENTITY_PREFIX):
                         prefix = _OLD_ENTITY_PREFIX
-                        old_state_ids.append(state.entity_id)
                     else:
                         continue
                     name = state.entity_id[len(prefix):]
@@ -69,20 +98,28 @@ class PlaylistStore:
                         videos = state.attributes.get("data", "[]")
                         if isinstance(videos, str):
                             videos = json.loads(videos)
-                        playlists.update(self._validate({name: videos}))
+                        entries.extend(self._validate({name: videos}).items())
+                        if prefix == _OLD_ENTITY_PREFIX or not valid_playlist_id(name):
+                            old_state_ids.append(state.entity_id)
                     except (ValueError, HomeAssistantError):
                         _LOGGER.warning("Skipping an invalid legacy playlist state")
-                if playlists:
-                    await self._async_save(playlists)
-                for entity_id in old_state_ids:
-                    self.hass.states.async_remove(entity_id)
+            playlists, renamed = _restore_playlists(entries)
+            if playlists and (data is None or renamed):
+                await self._async_save(playlists)
+            if renamed:
+                _LOGGER.warning("Repaired %d playlist IDs; use youtube_playlist_list to review the IDs", renamed)
+            for entity_id in old_state_ids:
+                self.hass.states.async_remove(entity_id)
             self.playlists = playlists
             for name, videos in playlists.items():
                 self._publish(name, videos)
             _LOGGER.info("Restored %d local playlists", len(playlists))
 
+    # Enforce ID validity on every write, including internal merges and migrations; related: services.py.
     async def _async_save(self, playlists):
         """Use atomic writes and verify data before publishing a mutation."""
+        if not all(valid_playlist_id(name) for name in playlists):
+            raise HomeAssistantError("Invalid playlist ID; storage was not updated")
         payload = {"playlists": playlists}
         try:
             await self.store.async_save(payload)
