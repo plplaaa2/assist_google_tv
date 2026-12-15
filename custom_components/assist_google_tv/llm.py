@@ -3,6 +3,7 @@ import json
 
 import voluptuous as vol
 
+from homeassistant.components.homeassistant import exposed_entities
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import llm
@@ -20,28 +21,25 @@ except ImportError:
     schema_api = vol
 
 
-# Share discovery and playback target checks; related: services.py and tests/test_service_only.py.
-def _players(hass, llm_context):
+# Recheck Assist exposure for discovery and playback; related: app_tools.py, services.py, tests/test_service_only.py.
+def _exposed_players(hass, llm_context, is_valid):
     if llm_context.assistant != "conversation":
         return []
-    app_link = playback_mode(hass) in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,))
-    domain = "remote" if app_link else "media_player"
-    is_valid = is_app_link_player if app_link else is_cast_player
     return [
         state for state in hass.states.async_all()
-        if state.entity_id.startswith(f"{domain}.")
-        and is_valid(hass, state.entity_id)
+        if is_valid(hass, state.entity_id)
+        and exposed_entities.async_should_expose(hass, llm_context.assistant, state.entity_id)
     ]
+
+
+def _players(hass, llm_context):
+    app_link = playback_mode(hass) in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,))
+    return _exposed_players(hass, llm_context, is_app_link_player if app_link else is_cast_player)
 
 
 # Netflix always targets Android TV Remote, independent of YouTube's playback mode.
 def _android_tv_remotes(hass, llm_context):
-    if llm_context.assistant != "conversation":
-        return []
-    return [
-        state for state in hass.states.async_all()
-        if state.entity_id.startswith("remote.") and is_app_link_player(hass, state.entity_id)
-    ]
+    return _exposed_players(hass, llm_context, is_app_link_player)
 
 
 class YouTubeSearchPlayTool(llm.Tool):
@@ -76,9 +74,12 @@ class YouTubeSearchPlayTool(llm.Tool):
         if args["entity_id"] not in {state.entity_id for state in _players(hass, llm_context)}:
             message = "Choose an Android TV Remote device" if playback_mode(hass) in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,)) else "Choose a media player provided by Google Cast"
             raise ServiceValidationError(message)
+        # Revalidate the fallback even for tools created before exposure changed; related: tests/test_service_only.py.
         if selected_mode in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,)):
             cast_entity = args.get("cast_entity_id")
-            if not cast_entity or not is_cast_player(hass, cast_entity):
+            if not cast_entity or cast_entity not in {
+                state.entity_id for state in _exposed_players(hass, llm_context, is_cast_player)
+            }:
                 raise ServiceValidationError("Choose a Google Cast fallback player")
         try:
             await hass.services.async_call(
@@ -152,13 +153,10 @@ def _tool_data(hass, llm_context):
         return [], ""
     targets = [{"entity_id": state.entity_id,
                 "name": state.attributes.get("friendly_name", state.entity_id)} for state in players]
-    # List shared Cast candidates once; related: services.py and tests/test_service_only.py.
+    # Include only exposed Cast fallback targets in the prompt; related: services.py and tests/test_service_only.py.
     cast_targets = []
     if playback_mode(hass) in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,)):
-        cast_players = [
-            state for state in hass.states.async_all()
-            if state.entity_id.startswith("media_player.") and is_cast_player(hass, state.entity_id)
-        ]
+        cast_players = _exposed_players(hass, llm_context, is_cast_player)
         if not cast_players:
             return [], ""
         cast_targets = [{"entity_id": state.entity_id,

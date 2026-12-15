@@ -247,12 +247,19 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(llm_tools.async_get_tools(self.hass, context, "other_api"))
         self.assertIsNone(llm_tools.async_get_tools(self.hass, context, "assist"))
 
+    # Verify Assist visibility at discovery and dispatch, including cached tools; related: llm.py.
     async def test_assist_tool_rechecks_exposure_and_configuration(self):
         context = self._llm_context()
         tool = (await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)).tools[0]
         call = SimpleNamespace(tool_args={"query": "music", "entity_id": "media_player.tv", "cast_entity_id": "media_player.tv"})
         self.hass.exposed.clear()
-        self.assertEqual(len((await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)).tools), 1)
+        hidden = await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)
+        self.assertEqual(hidden.tools, [])
+        self.assertEqual(hidden.api_prompt, "")
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, call, context)
+        self.hass.services.async_call.assert_not_awaited()
+        self.hass.exposed.add("media_player.tv")
         self.states["media_player.tv"].state = "unavailable"
         response = await tool.async_call(self.hass, call, context)
         self.assertEqual(response.data["status"], "playback_requested")
@@ -271,6 +278,65 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HAError):
             await tool.async_call(self.hass, call, context)
         self.hass.services.async_call.assert_not_awaited()
+
+    async def test_assist_filters_hidden_remotes_and_cast_fallbacks(self):
+        context = self._llm_context()
+        self.hass.data[services.DOMAIN]["playback_mode"] = "cast_fallback"
+        self.hass.exposed.add("remote.tv")
+        for entity_id, platform in (
+            ("remote.tv", "androidtv_remote"),
+            ("remote.private", "androidtv_remote"),
+            ("media_player.private", "cast"),
+        ):
+            self.entity_entries[entity_id] = SimpleNamespace(platform=platform)
+            self.states[entity_id] = SimpleNamespace(
+                entity_id=entity_id, state="on", attributes={"friendly_name": entity_id.split(".")[1]},
+            )
+        youtube = await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)
+        netflix = await llm_tools.NetflixAPI(self.hass).async_get_api_instance(context)
+        for instance in (youtube, netflix):
+            self.assertIn("remote.tv", instance.api_prompt)
+            self.assertNotIn("private", instance.api_prompt)
+        self.assertIn("media_player.tv", youtube.api_prompt)
+        for instance, targets in (
+            (youtube, {"entity_id": "remote.private", "cast_entity_id": "media_player.tv"}),
+            (youtube, {"entity_id": "remote.tv", "cast_entity_id": "media_player.private"}),
+            (netflix, {"entity_id": "remote.private"}),
+        ):
+            with self.subTest(targets=targets), self.assertRaises(HAError):
+                await instance.tools[0].async_call(
+                    self.hass, SimpleNamespace(tool_args={"query": "music", **targets}), context,
+                )
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_assist_rechecks_remote_and_cast_exposure_after_discovery(self):
+        context = self._llm_context()
+        self.hass.data[services.DOMAIN]["playback_mode"] = "smarttube_fallback"
+        self.hass.exposed.add("remote.tv")
+        self.states["remote.tv"] = SimpleNamespace(entity_id="remote.tv", state="on", attributes={})
+        youtube = llm_tools.YouTubeAPI(self.hass)
+        netflix = llm_tools.NetflixAPI(self.hass)
+        video = SimpleNamespace(tool_args={
+            "query": "music", "entity_id": "remote.tv", "cast_entity_id": "media_player.tv",
+        })
+        title = SimpleNamespace(tool_args={"query": "movie", "entity_id": "remote.tv"})
+        for api, request, target in (
+            (youtube, video, "media_player.tv"),
+            (youtube, video, "remote.tv"),
+            (netflix, title, "remote.tv"),
+        ):
+            with self.subTest(provider=api.id, target=target):
+                tool = (await api.async_get_api_instance(context)).tools[0]
+                with patch.object(self.hass, "exposed", self.hass.exposed - {target}):
+                    hidden = await api.async_get_api_instance(context)
+                    self.assertEqual(hidden.tools, [])
+                    self.assertEqual(hidden.api_prompt, "")
+                    with self.assertRaises(HAError):
+                        await tool.async_call(self.hass, request, context)
+        self.hass.services.async_call.assert_not_awaited()
+        instance = await youtube.async_get_api_instance(context)
+        result = await instance.tools[0].async_call(self.hass, video, context)
+        self.assertEqual(result.data["status"], "playback_requested")
 
     async def test_assist_errors_do_not_forward_backend_text(self):
         context = self._llm_context()
@@ -614,6 +680,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_netflix_assist_provider_is_separate_and_needs_no_youtube_key(self):
         context = self._llm_context()
+        self.hass.exposed.add("remote.tv")
         self.states["remote.tv"] = SimpleNamespace(
             entity_id="remote.tv", state="on", attributes={"friendly_name": "Living room TV"},
         )
@@ -866,6 +933,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_app_link_assist_lists_only_android_tv_remote(self):
         context = self._llm_context()
+        self.hass.exposed.add("remote.tv")
         self.hass.data[services.DOMAIN]["playback_mode"] = "youtube_app_fallback"
         self.states["remote.tv"] = SimpleNamespace(
             entity_id="remote.tv", state="on", attributes={"friendly_name": "Google TV"},
