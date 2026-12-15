@@ -12,12 +12,13 @@ import logging
 import urllib.parse
 import re
 import voluptuous as vol
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.auth.permissions.const import POLICY_CONTROL
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized, UnknownUser
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from typing import Any, Optional
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.core import Context, HomeAssistant, ServiceCall, SupportsResponse
 from .const import (
     CONF_API_KEY, CONF_NETFLIX_SEARCH_REGION, CONF_PLAYBACK_MODE,
     CONF_TV_ENTITY_ID, CONF_TV_METHOD,
@@ -537,6 +538,21 @@ def _netflix_episode_seasons(html: str) -> list[list[tuple[int, int]]]:
     return seasons
 
 
+# Authorize playback targets before lookup or dispatch; related: llm.py, app_tools.py, tests/test_service_only.py.
+async def _async_require_control(hass: HomeAssistant, context: Context, *targets: str | None) -> None:
+    """Check each target for user calls and preserve HA's userless automation context."""
+    if context.user_id is None:
+        return
+    user = await hass.auth.async_get_user(context.user_id)
+    if user is None:
+        raise UnknownUser(context=context)
+    for entity_id in targets:
+        if entity_id is None:
+            continue
+        if not user.is_active or not user.permissions.check_entity(entity_id, POLICY_CONTROL):
+            raise Unauthorized(context=context, entity_id=entity_id, permission=POLICY_CONTROL)
+
+
 # Detect and dismiss common Android TV screensavers before any content playback; related: app_tools.py.
 def _is_android_tv_screensaver(activity: str) -> bool:
     """Return whether current_activity identifies a known Android TV screensaver."""
@@ -548,11 +564,13 @@ def _is_android_tv_screensaver(activity: str) -> bool:
     } or any(marker in package for marker in ("screensaver", "screen_saver", "backdrop", "dream"))
 
 
+# Require the caller's context for every BACK command; related: app_tools.py and tests/test_service_only.py.
 async def _async_dismiss_screensaver(
-    hass: HomeAssistant, entity_id: str | None = None, method: str | None = None, context=None,
+    hass: HomeAssistant, entity_id: str | None, method: str | None, context: Context,
 ) -> bool:
     """Send BACK only when the configured TV reports a screensaver in the foreground."""
     runtime = hass.data.get(DOMAIN, {})
+    configured_target = not entity_id
     entity_id = entity_id or runtime.get(CONF_TV_ENTITY_ID)
     method = method or runtime.get(CONF_TV_METHOD)
     if not method and isinstance(entity_id, str):
@@ -568,14 +586,14 @@ async def _async_dismiss_screensaver(
         )
     if not isinstance(activity, str) or not _is_android_tv_screensaver(activity):
         return False
+    # Cast may use a separate control entity for BACK; related: app_tools.py and tests/test_service_only.py.
+    if configured_target:
+        await _async_require_control(hass, context, entity_id)
     service_domain, service = (
         ("remote", "send_command") if method == "remote" else ("androidtv", "adb_command")
     )
     service_data = {"entity_id": entity_id, "command": "BACK"}
-    call_kwargs = {"blocking": True}
-    if context is not None:
-        call_kwargs["context"] = context
-    await hass.services.async_call(service_domain, service, service_data, **call_kwargs)
+    await hass.services.async_call(service_domain, service, service_data, blocking=True, context=context)
     await asyncio.sleep(0.25)
     return True
 
@@ -630,7 +648,7 @@ async def _async_netflix_is_movie(hass: HomeAssistant, title_id: str) -> bool:
     return bool(match and match.group(1).casefold() == "movie")
 
 
-# Netflix title lookup and app-link launch; related: services.yaml and README.ko.md.
+# Authorize Netflix before search and retain the caller for both commands; related: llm.py and services.yaml.
 async def async_netflix_play(hass: HomeAssistant, call: ServiceCall) -> None:
     """Find a Netflix title and play movies or open the selected series page/episode."""
     query = (call.data.get("query") or "").strip()
@@ -649,6 +667,7 @@ async def async_netflix_play(hass: HomeAssistant, call: ServiceCall) -> None:
     if not is_app_link_player(hass, entity_id):
         raise ServiceValidationError("Choose a remote provided by Android TV Remote")
 
+    await _async_require_control(hass, call.context, entity_id)
     title_id = await _async_netflix_title_id(hass, query)
     if latest or episode is not None:
         content_id = await _async_netflix_episode_id(hass, title_id, season, episode, latest=latest)
@@ -658,12 +677,13 @@ async def async_netflix_play(hass: HomeAssistant, call: ServiceCall) -> None:
     else:
         activity = f"https://www.netflix.com/title/{title_id}?source=30"
     try:
-        await _async_dismiss_screensaver(
-            hass, entity_id, "remote", getattr(call, "context", None)
-        )
+        await _async_dismiss_screensaver(hass, entity_id, "remote", call.context)
         await hass.services.async_call(
-            "remote", "turn_on", {"entity_id": entity_id, "activity": activity}, blocking=True,
+            "remote", "turn_on", {"entity_id": entity_id, "activity": activity},
+            blocking=True, context=call.context,
         )
+    except Unauthorized:
+        raise
     except HomeAssistantError:
         _LOGGER.error("Netflix app-link launch failed for %s", entity_id)
         raise HomeAssistantError("Unable to open Netflix title on the selected TV") from None
@@ -740,7 +760,7 @@ def _playlist_id_from_input(value: str) -> Optional[str]:
         return None
 
 
-# Validate selected playback targets before API requests; related: llm.py/services.yaml.
+# Authorize YouTube and its optional Cast fallback before API requests; related: llm.py and services.yaml.
 async def async_search_play(hass: HomeAssistant, call: ServiceCall):
     """Search for or directly select one video and dispatch via configured playback mode."""
     query = (call.data.get("query") or "").strip()
@@ -751,11 +771,14 @@ async def async_search_play(hass: HomeAssistant, call: ServiceCall):
     app_link_mode = mode in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,))
     # Accept direct Cast targets in app-link modes; related: services.yaml.
     entity_id = call.data["entity_id"]
-    if not is_cast_player(hass, entity_id):
+    direct_cast = is_cast_player(hass, entity_id)
+    cast_entity_id = None if direct_cast else call.data.get("cast_entity_id")
+    if not direct_cast:
         if app_link_mode and not is_app_link_player(hass, entity_id):
             raise ServiceValidationError("Choose an Android TV Remote or Google Cast entity")
         if not app_link_mode:
             raise ServiceValidationError("Choose a media player provided by Google Cast")
+    await _async_require_control(hass, call.context, entity_id, cast_entity_id)
     playlist_id = _playlist_id_from_input(video) if video else None
     if video:
         if playlist_id:
@@ -777,30 +800,29 @@ async def async_search_play(hass: HomeAssistant, call: ServiceCall):
             raise HomeAssistantError("No YouTube video found")
         video_id = items[0]["id"]["videoId"]
     await _async_play_video(
-        hass, video_id, call.data["entity_id"], call.data.get("cast_entity_id"), playlist_id,
+        hass, video_id, entity_id, cast_entity_id, playlist_id, context=call.context,
     )
 
 
-# Share single-video dispatch between search and local playlist playback; related: services.yaml.
+# Preserve the caller across app links, key presses and fallback; related: llm.py and tests/test_service_only.py.
 async def _async_play_video(
     hass: HomeAssistant, video_id: str, entity_id: str,
     cast_entity_id: Optional[str] = None, playlist_id: Optional[str] = None,
+    *, context: Context,
 ):
     """Dispatch one known YouTube video using the configured app/Cast mode."""
     mode = playback_mode(hass)
     app_link_mode = mode in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,))
     # Dispatch explicit Cast targets directly; related: services.yaml.
     if is_cast_player(hass, entity_id):
-        await _async_dismiss_screensaver(hass, None)
-        await _async_cast_play(hass, entity_id, video_id, playlist_id)
+        await _async_dismiss_screensaver(hass, None, None, context)
+        await _async_cast_play(hass, entity_id, video_id, playlist_id, context=context)
         return
     if not app_link_mode:
         raise ServiceValidationError("Choose a media player provided by Google Cast")
     if not is_app_link_player(hass, entity_id):
         raise ServiceValidationError("Choose an Android TV Remote or Google Cast entity")
-    await _async_dismiss_screensaver(
-        hass, entity_id if app_link_mode else None,
-    )
+    await _async_dismiss_screensaver(hass, entity_id, "remote", context)
     if app_link_mode:
         activity = f"https://www.youtube.com/watch?v={video_id}"
         if playlist_id:
@@ -814,7 +836,7 @@ async def _async_play_video(
                 "remote", "turn_on", {
                     "entity_id": entity_id,
                     "activity": activity,
-                }, blocking=True,
+                }, blocking=True, context=context,
             )
             if playlist_id and mode in (PLAYBACK_MODE_SMARTTUBE, PLAYBACK_MODE_CAST_FALLBACK):
                 # SmartTube opens playlist links with the first item selected; related: async_playlist_play_service.
@@ -822,9 +844,11 @@ async def _async_play_video(
                 await hass.services.async_call(
                     "remote", "send_command", {
                         "entity_id": entity_id, "command": "DPAD_CENTER",
-                    }, blocking=True,
+                    }, blocking=True, context=context,
                 )
             return
+        except Unauthorized:
+            raise
         except HomeAssistantError:
             if mode not in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,)):
                 raise
@@ -833,14 +857,14 @@ async def _async_play_video(
                     "App-link playback failed; configure a valid Cast fallback entity"
                 ) from None
             _LOGGER.warning("Android TV app-link playback failed; trying Google Cast fallback")
-            await _async_cast_play(hass, cast_entity_id, video_id, playlist_id)
+            await _async_cast_play(hass, cast_entity_id, video_id, playlist_id, context=context)
             return
 
 
-# Keep Cast dispatch shared by the direct and fallback playback paths; related: async_search_play.
+# Require the original caller for Cast playback and queue operations; related: llm.py and services.yaml.
 async def _async_cast_play(
     hass: HomeAssistant, entity_id: str, video_id: str,
-    playlist_id: Optional[str] = None, *, enqueue: bool = False,
+    playlist_id: Optional[str] = None, *, context: Context, enqueue: bool = False,
 ) -> None:
     """Send or enqueue a YouTube Cast request for one validated video ID."""
     media_content_id = {"app_name": "youtube", "media_id": video_id}
@@ -853,7 +877,7 @@ async def _async_cast_play(
             "entity_id": entity_id,
             "media_content_type": "cast",
             "media_content_id": _json_module.dumps(media_content_id),
-        }, blocking=True,
+        }, blocking=True, context=context,
     )
 
 
@@ -974,7 +998,9 @@ async def async_playlist_play_service(hass: HomeAssistant, call: ServiceCall):
         raise ServiceValidationError("Choose a Google Cast entity to queue the remaining videos")
     if cast_entity_id and not is_cast_player(hass, cast_entity_id):
         raise ServiceValidationError("Choose a Google Cast player")
-    await _async_play_video(hass, videos[0]["videoId"], entity_id, cast_entity_id)
+    # Authorize the whole playlist before starting playback; related: playlist_store.py and tests/test_service_only.py.
+    await _async_require_control(hass, call.context, entity_id, cast_entity_id if app_link_mode else None)
+    await _async_play_video(hass, videos[0]["videoId"], entity_id, cast_entity_id, context=call.context)
     # SmartTube opens playlist links with the first item selected; activate it after the app settles.
     if app_link_mode and mode == PLAYBACK_MODE_SMARTTUBE:
         await asyncio.sleep(1)
@@ -982,11 +1008,11 @@ async def async_playlist_play_service(hass: HomeAssistant, call: ServiceCall):
             await hass.services.async_call(
                 "remote", "send_command", {
                     "entity_id": entity_id, "command": "DPAD_CENTER",
-                }, blocking=True,
+                }, blocking=True, context=call.context,
             )
     queue_entity = cast_entity_id if app_link_mode else entity_id
     for video in videos[1:]:
-        await _async_cast_play(hass, queue_entity, video["videoId"], enqueue=True)
+        await _async_cast_play(hass, queue_entity, video["videoId"], context=call.context, enqueue=True)
 
 
 async def async_setup_services(hass: HomeAssistant):
