@@ -824,20 +824,20 @@ async def async_search_play(hass: HomeAssistant, call: ServiceCall):
     )
 
 
-# Preserve the caller across app links, key presses and fallback; related: llm.py and tests/test_service_only.py.
+# Return the successful playback route for playlist controls; related: llm.py and tests/test_service_only.py.
 async def _async_play_video(
     hass: HomeAssistant, video_id: str, entity_id: str,
     cast_entity_id: Optional[str] = None, playlist_id: Optional[str] = None,
     *, context: Context,
-):
-    """Dispatch one known YouTube video using the configured app/Cast mode."""
+) -> str:
+    """Return the app mode or Cast after the playback request succeeds."""
     mode = playback_mode(hass)
     app_link_mode = mode in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,))
     # Dispatch explicit Cast targets directly; related: services.yaml.
     if is_cast_player(hass, entity_id):
         await _async_dismiss_screensaver(hass, None, None, context, cast_entity_id=entity_id)
         await _async_cast_play(hass, entity_id, video_id, playlist_id, context=context)
-        return
+        return PLAYBACK_MODE_CAST
     if not app_link_mode:
         raise ServiceValidationError("Choose a media player provided by Google Cast")
     if not is_app_link_player(hass, entity_id):
@@ -866,7 +866,7 @@ async def _async_play_video(
                         "entity_id": entity_id, "command": "DPAD_CENTER",
                     }, blocking=True, context=context,
                 )
-            return
+            return mode
         except Unauthorized:
             raise
         except HomeAssistantError:
@@ -878,7 +878,7 @@ async def _async_play_video(
                 ) from None
             _LOGGER.warning("Android TV app-link playback failed; trying Google Cast fallback")
             await _async_cast_play(hass, cast_entity_id, video_id, playlist_id, context=context)
-            return
+            return PLAYBACK_MODE_CAST
 
 
 # Require the original caller for Cast playback and queue operations; related: llm.py and services.yaml.
@@ -1012,9 +1012,11 @@ async def async_playlist_play_service(hass: HomeAssistant, call: ServiceCall):
         raise ServiceValidationError("Choose a Google Cast player")
     # Authorize the whole playlist before starting playback; related: playlist_store.py and tests/test_service_only.py.
     await _async_require_control(hass, call.context, entity_id, cast_entity_id if app_link_mode else None)
-    await _async_play_video(hass, videos[0]["videoId"], entity_id, cast_entity_id, context=call.context)
-    # SmartTube opens playlist links with the first item selected; activate it after the app settles.
-    if app_link_mode and mode == PLAYBACK_MODE_SMARTTUBE:
+    # Skip Remote activation after Cast fallback; related: tests/test_service_only.py.
+    playback_route = await _async_play_video(
+        hass, videos[0]["videoId"], entity_id, cast_entity_id, context=call.context,
+    )
+    if playback_route == PLAYBACK_MODE_SMARTTUBE:
         await asyncio.sleep(1)
         if entity_id.startswith("remote."):
             await hass.services.async_call(

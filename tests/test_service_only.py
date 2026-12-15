@@ -1303,6 +1303,35 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, {"app_name": "youtube", "media_id": "dQw4w9WgXcQ"})
         self.assertEqual(second, {"app_name": "youtube", "media_id": "jNQXAC9IVRw", "enqueue": True})
 
+    # Keep queueing without further Remote commands after Cast takes over; related: services.py.
+    async def test_playlist_play_smarttube_failure_queues_on_cast_without_remote_keys(self):
+        self._set_playback_user("remote.tv", "media_player.tv")
+        runtime = self.hass.data[services.DOMAIN]
+        runtime["playback_mode"] = "smarttube_fallback"
+        ids = ["dQw4w9WgXcQ", "jNQXAC9IVRw", "abcdefghijk"]
+        await runtime[playlist_store.DATA_PLAYLIST_STORE].async_merge(
+            "music", [{"videoId": video} for video in ids],
+        )
+        async def dispatch(domain, service, data, **kwargs):
+            if domain == "remote":
+                raise HAError("Remote offline")
+
+        self.hass.services.async_call.side_effect = dispatch
+        with patch.object(services.asyncio, "sleep", AsyncMock()) as sleep:
+            await self.hass.services.invoke("youtube_playlist_play", {
+                "playlist_id": "music", "entity_id": "remote.tv", "cast_entity_id": "media_player.tv",
+            })
+        sleep.assert_not_awaited()
+        launch, *casts = self.hass.services.async_call.await_args_list
+        self.assertEqual(launch.args[:2], ("remote", "turn_on"))
+        for index, (video, invocation) in enumerate(zip(ids, casts, strict=True)):
+            self.assertEqual(invocation.args[:2], ("media_player", "play_media"))
+            self.assertEqual(invocation.args[2]["entity_id"], "media_player.tv")
+            self.assertIs(invocation.kwargs["context"], self.hass.services.context)
+            payload = json.loads(invocation.args[2]["media_content_id"])
+            self.assertEqual(payload["media_id"], video)
+            self.assertEqual(payload.get("enqueue", False), index > 0)
+
     async def test_playlist_play_starts_remote_then_queues_remaining_cast_videos(self):
         self._set_playback_user("remote.tv", "media_player.tv")
         playlists = self.hass.data[services.DOMAIN][playlist_store.DATA_PLAYLIST_STORE]
