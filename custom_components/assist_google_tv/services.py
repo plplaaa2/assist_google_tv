@@ -575,6 +575,7 @@ def _is_android_tv_screensaver(activity: str) -> bool:
 # Require the caller's context for every BACK command; related: app_tools.py and tests/test_service_only.py.
 async def _async_dismiss_screensaver(
     hass: HomeAssistant, entity_id: str | None, method: str | None, context: Context,
+    *, cast_entity_id: str | None = None,
 ) -> bool:
     """Send BACK only when the configured TV reports a screensaver in the foreground."""
     runtime = hass.data.get(DOMAIN, {})
@@ -585,6 +586,17 @@ async def _async_dismiss_screensaver(
         method = "remote" if entity_id.startswith("remote.") else "adb"
     if not entity_id or method not in ("remote", "adb"):
         return False
+    # Only use a configured controller linked to the selected Cast device; related: config_flow.py, tests/test_service_only.py.
+    if configured_target:
+        if not cast_entity_id:
+            return False
+        registry = er.async_get(hass)
+        device_id = getattr(registry.async_get(cast_entity_id), "device_id", None)
+        controller = registry.async_get(entity_id)
+        if not device_id or getattr(controller, "device_id", None) != device_id:
+            return False
+        if controller.platform != ("androidtv_remote" if method == "remote" else "androidtv"):
+            return False
     state = hass.states.get(entity_id)
     attributes = getattr(state, "attributes", {}) if state else {}
     activity = ""
@@ -823,7 +835,7 @@ async def _async_play_video(
     app_link_mode = mode in (PLAYBACK_MODE_APP_LINKS + (PLAYBACK_MODE_CAST_FALLBACK,))
     # Dispatch explicit Cast targets directly; related: services.yaml.
     if is_cast_player(hass, entity_id):
-        await _async_dismiss_screensaver(hass, None, None, context)
+        await _async_dismiss_screensaver(hass, None, None, context, cast_entity_id=entity_id)
         await _async_cast_play(hass, entity_id, video_id, playlist_id, context=context)
         return
     if not app_link_mode:

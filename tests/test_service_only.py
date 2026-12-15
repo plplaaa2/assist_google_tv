@@ -799,6 +799,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_call.assert_awaited_once()
 
     async def test_playback_checks_configured_screensaver_target_before_back(self):
+        self.entity_entries["media_player.tv"].device_id = "living"
+        self.entity_entries["media_player.android_tv"] = SimpleNamespace(platform="androidtv", device_id="living")
         self._set_playback_user("media_player.tv")
         self.hass.data[services.DOMAIN].update(tv_method="adb", tv_entity_id="media_player.android_tv")
         self.states["media_player.android_tv"] = SimpleNamespace(attributes={"app_id": "com.android.dreams.basic"})
@@ -869,7 +871,27 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    # Check Cast controller identity independently of friendly names; related: services.py.
+    async def test_cast_skips_unrelated_or_unlinked_screensaver(self):
+        self.hass.data[services.DOMAIN].update(tv_method="remote", tv_entity_id="remote.tv")
+        self.states["remote.tv"] = SimpleNamespace(attributes={"current_activity": "com.google.android.backdrop"})
+        self._set_playback_user("media_player.tv")
+        for player, controller in (("bedroom", "living"), (None, None), ("bedroom", None), (None, "living")):
+            with self.subTest(player=player, controller=controller):
+                self.entity_entries["media_player.tv"].device_id = player
+                self.entity_entries["remote.tv"].device_id = controller
+                self.hass.services.async_call.reset_mock()
+                await self.hass.services.invoke("youtube_search_play", {
+                    "video": "dQw4w9WgXcQ", "entity_id": "media_player.tv",
+                })
+                self.hass.services.async_call.assert_awaited_once()
+                sent = self.hass.services.async_call.await_args
+                self.assertEqual(sent.args[:2], ("media_player", "play_media"))
+                self.assertEqual(sent.args[2]["entity_id"], "media_player.tv")
+
     async def test_cast_play_dismisses_configured_adb_screensaver_first(self):
+        self.entity_entries["media_player.tv"].device_id = "living"
+        self.entity_entries["media_player.android_tv"] = SimpleNamespace(platform="androidtv", device_id="living")
         self.hass.data[services.DOMAIN].update({
             services.CONF_PLAYBACK_MODE: "cast",
             "tv_method": "adb",

@@ -148,4 +148,6 @@ data:
 - **The input option is missing.** Check that the TV is online in the ADB integration, reopen the options, and confirm the desired input appears in the TV's own input menu.
 - **The TV disappeared after full shutdown.** Turn it on with the physical remote and wait for ADB to reconnect.
 
-When the TV reports a foreground screensaver, the integration attempts to dismiss it before playback or app launch. A successful playback request means Home Assistant handed off playback to the selected device. Check the TV to confirm picture and sound.
+When the TV reports a foreground screensaver, the integration attempts to dismiss it before playback or app launch. For direct Cast playback, it only dismisses the screensaver if Home Assistant links the Cast player and the configured Remote or ADB entity to the same device. Playback still proceeds if the link cannot be verified.
+
+A successful playback request means Home Assistant handed off playback to the selected device. Check the TV to confirm picture and sound.
