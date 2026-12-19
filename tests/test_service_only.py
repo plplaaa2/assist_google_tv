@@ -505,7 +505,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         instance = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
         self.assertEqual([tool.name for tool in instance.tools], [
             "assist_google_tv__open_app", "assist_google_tv__go_home", "assist_google_tv__stop_app",
-            "assist_google_tv__select_input", "assist_google_tv__turn_off_tv", "assist_google_tv__shutdown_tv",
+            "assist_google_tv__select_input", "assist_google_tv__turn_on_tv", "assist_google_tv__turn_off_tv", "assist_google_tv__shutdown_tv",
         ])
         home_result = await instance.tools[1].async_call(
             self.hass, SimpleNamespace(tool_args={}), context,
@@ -594,6 +594,33 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             f'clickable="true" enabled="true" focused="{str(focused).lower()}" />'
             '</node></hierarchy>'
         )
+
+    # Verify wake uses the configured ADB target and checks exposure and shell acknowledgment.
+    # Related files: app_tools.py, adb_tv.py.
+    async def test_adb_wake_requires_authorized_available_target_and_acknowledgment(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
+
+        context = self._llm_context()
+        self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
+        api = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
+        tool = next(tool for tool in api.tools if tool.name == "assist_google_tv__turn_on_tv")
+        self.hass.services.async_call.return_value = {"adb_response": "ok"}
+        result = await tool.async_call(self.hass, SimpleNamespace(tool_args={}), context)
+        self.assertEqual(result.data["status"], "wake_requested")
+        self.hass.services.async_call.assert_awaited_once_with(
+            "androidtv", "adb_command",
+            {"entity_id": "media_player.tv", "command": "input keyevent KEYCODE_WAKEUP && printf 'ok\\n'"},
+            blocking=True, return_response=True, context=context.context,
+        )
+        self.hass.services.async_call.reset_mock()
+        self.hass.exposed.remove("media_player.tv")
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={}), context)
+        self.hass.services.async_call.assert_not_awaited()
+        self.hass.exposed.add("media_player.tv")
+        self.hass.services.async_call.return_value = {"adb_response": ""}
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={}), context)
 
     async def test_adb_standby_and_full_shutdown_send_distinct_commands(self):
         from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI

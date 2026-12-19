@@ -290,6 +290,18 @@ class GoogleTVInputTool(GoogleTVADBTool):
         return {"status": "input_selected", "input": target}
 
 
+# Wake the configured ADB TV using the same authorization and lock as standby.
+# Related files: adb_tv.py, tests/test_service_only.py.
+class GoogleTVTurnOnTool(GoogleTVADBTool):
+    name = f"{DOMAIN}__turn_on_tv"
+    title = "Google TV 켜기"
+    description = "Wake the configured Google TV from standby using ADB."
+
+    async def _async_execute(self, hass, entity_id, context, settings, args):
+        await async_adb_keys(hass, entity_id, context, "WAKEUP")
+        return {"status": "wake_requested"}
+
+
 class GoogleTVTurnOffTool(GoogleTVADBTool):
     name = f"{DOMAIN}__turn_off_tv"
     title = "Google TV 끄기"
@@ -355,6 +367,7 @@ class GoogleTVAppsAPI(llm.API):
             if method == "adb":
                 tools.extend((
                     GoogleTVInputTool(self._entry, self._adb_lock),
+                    GoogleTVTurnOnTool(self._entry, self._adb_lock),
                     GoogleTVTurnOffTool(self._entry, self._adb_lock),
                     self._shutdown_tool,
                 ))

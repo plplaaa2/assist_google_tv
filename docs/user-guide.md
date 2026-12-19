@@ -50,12 +50,13 @@ The playback tool IDs are `assist_google_tv__youtube_search_play` and `assist_go
 
 ## Switch inputs or turn off the TV
 
-**Input switching, standby, and full shutdown are ADB only.** Select **Android TV ADB** for the TV and enable **Assist Google TV (App Launch)**. The integration discovers the TV's inputs while the ADB connection is available. For switching, the requested input must be visible and selectable in the TV's input menu.
+**Input switching, wake, standby, and full shutdown are ADB only.** Select **Android TV ADB** for the TV and enable **Assist Google TV (App Launch)**. Wake requests require an available ADB connection and may not work after a full shutdown disconnects ADB. The integration discovers the TV's inputs while the ADB connection is available. For switching, the requested input must be visible and selectable in the TV's input menu.
 
 | Try saying | What happens |
 | --- | --- |
 | “Switch the TV to HDMI 2.” | Selects HDMI 2 and verifies that the TV reports it as active. |
 | “Watch live TV.” | Selects the configured broadcast input. The built-in tuner is the default when available. |
+| “Turn on the TV.” | Requests that the connected TV wake from standby. |
 | “Turn off the TV.” | Puts the TV in standby. |
 | “Shut down the TV completely.” | Opens Android's power-off dialog and confirms it when the focused button is recognized. ADB disconnects when the TV shuts down. |
 
