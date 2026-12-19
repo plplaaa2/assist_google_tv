@@ -44,6 +44,8 @@ TV 한 대에 여러 엔티티가 있을 수 있습니다. 표시 이름이 같�
 
 설정에서 선택한 앱 이름을 사용하세요. ADB 방식에서는 “넷플릭스 앱 종료해 줘”라고 말하면 TV가 켜진 상태에서 해당 앱을 종료할 수 있습니다.
 
+ADB 앱 실행은 선택한 앱의 패키지 ID를 사용합니다. TV 소스 목록에 앱 표시 이름만 있거나 앱이 아직 실행 중이 아니어도 요청할 수 있습니다.
+
 재생 도구 ID는 `assist_google_tv__youtube_search_play`와 `assist_google_tv__netflix_play`입니다. 앱 실행과 홈 이동은 `assist_google_tv__open_app`과 `assist_google_tv__go_home`을 사용합니다. ADB 앱 종료 도구는 `assist_google_tv__stop_app`입니다.
 
 ## TV 입력 전환과 종료

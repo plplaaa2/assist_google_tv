@@ -44,6 +44,8 @@ Expose the entities from the connection table to Assist. Open the settings for a
 
 Use the app name selected during setup. With ADB, you can also say “Close the Netflix app” to stop that configured app while leaving the TV on.
 
+ADB app launch uses the configured package ID even when the TV's source list contains display names or omits apps that are not running.
+
 The playback tool IDs are `assist_google_tv__youtube_search_play` and `assist_google_tv__netflix_play`. App navigation uses `assist_google_tv__open_app` and `assist_google_tv__go_home`. The ADB app stop tool is `assist_google_tv__stop_app`.
 
 ## Switch inputs or turn off the TV

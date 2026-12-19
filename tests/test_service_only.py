@@ -456,6 +456,43 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             blocking=True, context=context.context,
         )
 
+    # Use the configured app ID even when ADB reports only display names or running apps.
+    # Related files: app_tools.py, config_flow.py.
+    async def test_adb_launch_accepts_configured_package_absent_from_source_list(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI, schema_api
+
+        context = self._llm_context()
+        self.entry.options.update({
+            "tv_method": "adb",
+            "tv_entity_id": "media_player.tv",
+            "tv_apps": '[{"name":"YouTube","launch":"com.google.android.youtube.tv"},'
+                       '{"name":"Spotify","launch":"com.spotify.tv.android"}]',
+        })
+        instance = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
+        tool = next(item for item in instance.tools if item.name == "assist_google_tv__open_app")
+        for app_name, package, sources in (
+            ("YouTube", "com.google.android.youtube.tv", ["YouTube", "Netflix"]),
+            ("Spotify", "com.spotify.tv.android", ["Netflix"]),
+        ):
+            with self.subTest(app=app_name):
+                self.states["media_player.tv"].attributes["source_list"] = sources
+                self.hass.services.async_call.reset_mock()
+                with patch("custom_components.assist_google_tv.app_tools._async_dismiss_screensaver", new=AsyncMock()), \
+                     patch("custom_components.assist_google_tv.app_tools.asyncio.sleep", new=AsyncMock()):
+                    result = await tool.async_call(self.hass, SimpleNamespace(tool_args={"app_name": app_name}), context)
+                self.assertEqual(result.data["status"], "app_launch_requested")
+                self.hass.services.async_call.assert_any_await(
+                    "media_player", "select_source", {"entity_id": "media_player.tv", "source": package},
+                    blocking=True, context=context.context,
+                )
+        self.hass.services.async_call.reset_mock()
+        with self.assertRaises((vol.Invalid, schema_api.Invalid)):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={"app_name": "Unknown"}), context)
+        self.hass.exposed.remove("media_player.tv")
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={"app_name": "YouTube"}), context)
+        self.hass.services.async_call.assert_not_awaited()
+
     async def test_google_tv_adb_app_stop_does_not_power_off_tv(self):
         context = self._llm_context()
         self.entry.options.update({

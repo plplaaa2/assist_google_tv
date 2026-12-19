@@ -96,9 +96,8 @@ class GoogleTVAppTool(llm.Tool):
                     raise ServiceValidationError("Invalid Google TV app launch value")
                 if not hass.services.has_service("media_player", "select_source"):
                     raise ServiceValidationError("Android TV ADB service is unavailable")
-                available = state.attributes.get("source_list")
-                if isinstance(available, list) and available and source not in available:
-                    raise ServiceValidationError("Configured app is not listed by the TV")
+                # ADB source_list can contain display names or running apps rather than package IDs.
+                # Related files: config_flow.py, tests/test_service_only.py.
                 if not hass.services.has_service("androidtv", "adb_command"):
                     raise ServiceValidationError("Android TV ADB service is unavailable")
                 await hass.services.async_call(
