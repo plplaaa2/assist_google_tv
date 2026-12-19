@@ -2,6 +2,15 @@
 
 Notable changes to Assist Google TV are documented here.
 
+## Unreleased
+
+- Add an ADB wake tool for the configured TV. Waking requires an available ADB connection and may not work after a full shutdown.
+- Allow configured ADB apps to launch by package ID even when the reported source list contains display names or omits apps that are not running.
+- Respect Assist exposure and caller permissions for playback and Cast fallback targets, and carry the caller context through playback actions.
+- Limit Cast screensaver dismissal to the matching TV device and skip SmartTube confirmation when Cast takes over playlist playback.
+- Validate saved playlist IDs and recover legacy names without overwriting existing playlists.
+- Coalesce overlapping full-shutdown requests to avoid repeating the TV shutdown interaction.
+
 ## [1.1.0] - 2026-11-23
 
 - Add **ADB-only TV input switching** with input discovery, verification of the active input, and a configurable source for live TV.
