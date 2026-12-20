@@ -2,7 +2,7 @@
 
 Notable changes to Assist Google TV are documented here.
 
-## Unreleased
+## [1.1.1] - 2026-12-20
 
 - Add an ADB wake tool for the configured TV. Waking requires an available ADB connection and may not work after a full shutdown.
 - Allow configured ADB apps to launch by package ID even when the reported source list contains display names or omits apps that are not running.
