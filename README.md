@@ -5,7 +5,7 @@ Control Google TV with Home Assistant Assist. Play YouTube and Netflix, manage s
 YouTube and Netflix are the only streaming services currently supported. Support for other streaming services will be added once subscriptions to those services are available for development and testing.
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge)](https://github.com/hacs/integration)
-![Version](https://img.shields.io/badge/version-v1.1.0-blue.svg?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-v1.1.1-blue.svg?style=for-the-badge)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Me-F16061?style=for-the-badge&logo=ko-fi)](https://ko-fi.com/plplaaa2)
 
 [User guide](docs/user-guide.md) · [한국어 README](README.ko.md) · [Release notes](CHANGELOG.md)

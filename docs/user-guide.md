@@ -44,16 +44,19 @@ Expose the entities from the connection table to Assist. Open the settings for a
 
 Use the app name selected during setup. With ADB, you can also say “Close the Netflix app” to stop that configured app while leaving the TV on.
 
+ADB app launch uses the configured package ID even when the TV's source list contains display names or omits apps that are not running.
+
 The playback tool IDs are `assist_google_tv__youtube_search_play` and `assist_google_tv__netflix_play`. App navigation uses `assist_google_tv__open_app` and `assist_google_tv__go_home`. The ADB app stop tool is `assist_google_tv__stop_app`.
 
 ## Switch inputs or turn off the TV
 
-**Input switching, standby, and full shutdown are ADB only.** Select **Android TV ADB** for the TV and enable **Assist Google TV (App Launch)**. The integration discovers the TV's inputs while the ADB connection is available. For switching, the requested input must be visible and selectable in the TV's input menu.
+**Input switching, wake, standby, and full shutdown are ADB only.** Select **Android TV ADB** for the TV and enable **Assist Google TV (App Launch)**. Wake requests require an available ADB connection and may not work after a full shutdown disconnects ADB. The integration discovers the TV's inputs while the ADB connection is available. For switching, the requested input must be visible and selectable in the TV's input menu.
 
 | Try saying | What happens |
 | --- | --- |
 | “Switch the TV to HDMI 2.” | Selects HDMI 2 and verifies that the TV reports it as active. |
 | “Watch live TV.” | Selects the configured broadcast input. The built-in tuner is the default when available. |
+| “Turn on the TV.” | Requests that the connected TV wake from standby. |
 | “Turn off the TV.” | Puts the TV in standby. |
 | “Shut down the TV completely.” | Opens Android's power-off dialog and confirms it when the focused button is recognized. ADB disconnects when the TV shuts down. |
 
@@ -98,6 +101,10 @@ data:
 ### Save and play local YouTube playlists
 
 Saved playlists belong to Home Assistant and persist across restarts. Saving to an existing playlist adds the supplied videos. These playlist management actions run from Home Assistant.
+
+Use English letters and digits with optional single underscores between words, as in `my_music`. Both `My Music` and `my-music` are stored as `my_music`. IDs with leading, trailing, or repeated underscores are rejected.
+
+On startup, the integration repairs older IDs by trimming outer underscores and collapsing repeated underscores. It uses `recovered` for empty names and adds suffixes such as `_2` or `_3` to keep playlists separate when names collide. If a repair warning appears, run `assist_google_tv.youtube_playlist_list` without arguments to find the new IDs and update any affected automations.
 
 ```yaml
 action: assist_google_tv.youtube_playlist_save
@@ -144,4 +151,6 @@ data:
 - **The input option is missing.** Check that the TV is online in the ADB integration, reopen the options, and confirm the desired input appears in the TV's own input menu.
 - **The TV disappeared after full shutdown.** Turn it on with the physical remote and wait for ADB to reconnect.
 
-When the TV reports a foreground screensaver, the integration attempts to dismiss it before playback or app launch. A successful playback request means Home Assistant handed off playback to the selected device. Check the TV to confirm picture and sound.
+When the TV reports a foreground screensaver, the integration attempts to dismiss it before playback or app launch. For direct Cast playback, it only dismisses the screensaver if Home Assistant links the Cast player and the configured Remote or ADB entity to the same device. Playback still proceeds if the link cannot be verified.
+
+A successful playback request means Home Assistant handed off playback to the selected device. Check the TV to confirm picture and sound.

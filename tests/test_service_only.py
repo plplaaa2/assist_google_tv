@@ -24,6 +24,19 @@ class HAError(Exception):
     pass
 
 
+# Model HA authorization failures separately from playback errors; related: services.py.
+class Unauthorized(HAError):
+    def __init__(self, *, context, entity_id=None, permission=None):
+        super().__init__("Unauthorized")
+        self.context = context
+        self.entity_id = entity_id
+        self.permission = permission
+
+
+class UnknownUser(Unauthorized):
+    pass
+
+
 class SupportsResponse(Enum):
     OPTIONAL = "optional"
     ONLY = "only"
@@ -101,9 +114,15 @@ class SelectorMode(Enum):
 
 modules = {
     "homeassistant": {},
-    "homeassistant.core": {"HomeAssistant": object, "ServiceCall": object, "SupportsResponse": SupportsResponse, "callback": lambda f: f},
+    "homeassistant.core": {
+        "Context": object, "HomeAssistant": object, "ServiceCall": object,
+        "SupportsResponse": SupportsResponse, "callback": lambda f: f,
+    },
     "homeassistant.config_entries": {"ConfigEntry": object, "ConfigFlow": Flow, "OptionsFlow": Flow},
-    "homeassistant.exceptions": {"HomeAssistantError": HAError, "ServiceValidationError": HAError, "ConfigEntryError": HAError},
+    "homeassistant.exceptions": {
+        "HomeAssistantError": HAError, "ServiceValidationError": HAError, "ConfigEntryError": HAError,
+        "Unauthorized": Unauthorized, "UnknownUser": UnknownUser,
+    },
     "homeassistant.helpers": {},
     "homeassistant.helpers.config_validation": {"string": vol.All(str), "entity_id": entity_id},
     "homeassistant.helpers.aiohttp_client": {"async_get_clientsession": lambda hass: hass.session},
@@ -153,6 +172,7 @@ class Registry:
     def __init__(self):
         self.actions = {}
         self.async_call = AsyncMock()
+        self.context = SimpleNamespace(user_id=None)
 
     def has_service(self, domain, name):
         return (domain == "assist_google_tv" and name in self.actions) or domain in {
@@ -164,7 +184,7 @@ class Registry:
 
     async def invoke(self, name, data):
         handler, schema, _supports_response = self.actions[name]
-        return await handler(SimpleNamespace(data=schema(data)))
+        return await handler(SimpleNamespace(data=schema(data), context=self.context))
 
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -247,12 +267,19 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(llm_tools.async_get_tools(self.hass, context, "other_api"))
         self.assertIsNone(llm_tools.async_get_tools(self.hass, context, "assist"))
 
+    # Verify Assist visibility at discovery and dispatch, including cached tools; related: llm.py.
     async def test_assist_tool_rechecks_exposure_and_configuration(self):
         context = self._llm_context()
         tool = (await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)).tools[0]
         call = SimpleNamespace(tool_args={"query": "music", "entity_id": "media_player.tv", "cast_entity_id": "media_player.tv"})
         self.hass.exposed.clear()
-        self.assertEqual(len((await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)).tools), 1)
+        hidden = await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)
+        self.assertEqual(hidden.tools, [])
+        self.assertEqual(hidden.api_prompt, "")
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, call, context)
+        self.hass.services.async_call.assert_not_awaited()
+        self.hass.exposed.add("media_player.tv")
         self.states["media_player.tv"].state = "unavailable"
         response = await tool.async_call(self.hass, call, context)
         self.assertEqual(response.data["status"], "playback_requested")
@@ -271,6 +298,65 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HAError):
             await tool.async_call(self.hass, call, context)
         self.hass.services.async_call.assert_not_awaited()
+
+    async def test_assist_filters_hidden_remotes_and_cast_fallbacks(self):
+        context = self._llm_context()
+        self.hass.data[services.DOMAIN]["playback_mode"] = "cast_fallback"
+        self.hass.exposed.add("remote.tv")
+        for entity_id, platform in (
+            ("remote.tv", "androidtv_remote"),
+            ("remote.private", "androidtv_remote"),
+            ("media_player.private", "cast"),
+        ):
+            self.entity_entries[entity_id] = SimpleNamespace(platform=platform)
+            self.states[entity_id] = SimpleNamespace(
+                entity_id=entity_id, state="on", attributes={"friendly_name": entity_id.split(".")[1]},
+            )
+        youtube = await llm_tools.YouTubeAPI(self.hass).async_get_api_instance(context)
+        netflix = await llm_tools.NetflixAPI(self.hass).async_get_api_instance(context)
+        for instance in (youtube, netflix):
+            self.assertIn("remote.tv", instance.api_prompt)
+            self.assertNotIn("private", instance.api_prompt)
+        self.assertIn("media_player.tv", youtube.api_prompt)
+        for instance, targets in (
+            (youtube, {"entity_id": "remote.private", "cast_entity_id": "media_player.tv"}),
+            (youtube, {"entity_id": "remote.tv", "cast_entity_id": "media_player.private"}),
+            (netflix, {"entity_id": "remote.private"}),
+        ):
+            with self.subTest(targets=targets), self.assertRaises(HAError):
+                await instance.tools[0].async_call(
+                    self.hass, SimpleNamespace(tool_args={"query": "music", **targets}), context,
+                )
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_assist_rechecks_remote_and_cast_exposure_after_discovery(self):
+        context = self._llm_context()
+        self.hass.data[services.DOMAIN]["playback_mode"] = "smarttube_fallback"
+        self.hass.exposed.add("remote.tv")
+        self.states["remote.tv"] = SimpleNamespace(entity_id="remote.tv", state="on", attributes={})
+        youtube = llm_tools.YouTubeAPI(self.hass)
+        netflix = llm_tools.NetflixAPI(self.hass)
+        video = SimpleNamespace(tool_args={
+            "query": "music", "entity_id": "remote.tv", "cast_entity_id": "media_player.tv",
+        })
+        title = SimpleNamespace(tool_args={"query": "movie", "entity_id": "remote.tv"})
+        for api, request, target in (
+            (youtube, video, "media_player.tv"),
+            (youtube, video, "remote.tv"),
+            (netflix, title, "remote.tv"),
+        ):
+            with self.subTest(provider=api.id, target=target):
+                tool = (await api.async_get_api_instance(context)).tools[0]
+                with patch.object(self.hass, "exposed", self.hass.exposed - {target}):
+                    hidden = await api.async_get_api_instance(context)
+                    self.assertEqual(hidden.tools, [])
+                    self.assertEqual(hidden.api_prompt, "")
+                    with self.assertRaises(HAError):
+                        await tool.async_call(self.hass, request, context)
+        self.hass.services.async_call.assert_not_awaited()
+        instance = await youtube.async_get_api_instance(context)
+        result = await instance.tools[0].async_call(self.hass, video, context)
+        self.assertEqual(result.data["status"], "playback_requested")
 
     async def test_assist_errors_do_not_forward_backend_text(self):
         context = self._llm_context()
@@ -370,6 +456,43 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             blocking=True, context=context.context,
         )
 
+    # Use the configured app ID even when ADB reports only display names or running apps.
+    # Related files: app_tools.py, config_flow.py.
+    async def test_adb_launch_accepts_configured_package_absent_from_source_list(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI, schema_api
+
+        context = self._llm_context()
+        self.entry.options.update({
+            "tv_method": "adb",
+            "tv_entity_id": "media_player.tv",
+            "tv_apps": '[{"name":"YouTube","launch":"com.google.android.youtube.tv"},'
+                       '{"name":"Spotify","launch":"com.spotify.tv.android"}]',
+        })
+        instance = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
+        tool = next(item for item in instance.tools if item.name == "assist_google_tv__open_app")
+        for app_name, package, sources in (
+            ("YouTube", "com.google.android.youtube.tv", ["YouTube", "Netflix"]),
+            ("Spotify", "com.spotify.tv.android", ["Netflix"]),
+        ):
+            with self.subTest(app=app_name):
+                self.states["media_player.tv"].attributes["source_list"] = sources
+                self.hass.services.async_call.reset_mock()
+                with patch("custom_components.assist_google_tv.app_tools._async_dismiss_screensaver", new=AsyncMock()), \
+                     patch("custom_components.assist_google_tv.app_tools.asyncio.sleep", new=AsyncMock()):
+                    result = await tool.async_call(self.hass, SimpleNamespace(tool_args={"app_name": app_name}), context)
+                self.assertEqual(result.data["status"], "app_launch_requested")
+                self.hass.services.async_call.assert_any_await(
+                    "media_player", "select_source", {"entity_id": "media_player.tv", "source": package},
+                    blocking=True, context=context.context,
+                )
+        self.hass.services.async_call.reset_mock()
+        with self.assertRaises((vol.Invalid, schema_api.Invalid)):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={"app_name": "Unknown"}), context)
+        self.hass.exposed.remove("media_player.tv")
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={"app_name": "YouTube"}), context)
+        self.hass.services.async_call.assert_not_awaited()
+
     async def test_google_tv_adb_app_stop_does_not_power_off_tv(self):
         context = self._llm_context()
         self.entry.options.update({
@@ -382,7 +505,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         instance = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
         self.assertEqual([tool.name for tool in instance.tools], [
             "assist_google_tv__open_app", "assist_google_tv__go_home", "assist_google_tv__stop_app",
-            "assist_google_tv__select_input", "assist_google_tv__turn_off_tv", "assist_google_tv__shutdown_tv",
+            "assist_google_tv__select_input", "assist_google_tv__turn_on_tv", "assist_google_tv__turn_off_tv", "assist_google_tv__shutdown_tv",
         ])
         home_result = await instance.tools[1].async_call(
             self.hass, SimpleNamespace(tool_args={}), context,
@@ -472,6 +595,33 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             '</node></hierarchy>'
         )
 
+    # Verify wake uses the configured ADB target and checks exposure and shell acknowledgment.
+    # Related files: app_tools.py, adb_tv.py.
+    async def test_adb_wake_requires_authorized_available_target_and_acknowledgment(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
+
+        context = self._llm_context()
+        self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
+        api = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
+        tool = next(tool for tool in api.tools if tool.name == "assist_google_tv__turn_on_tv")
+        self.hass.services.async_call.return_value = {"adb_response": "ok"}
+        result = await tool.async_call(self.hass, SimpleNamespace(tool_args={}), context)
+        self.assertEqual(result.data["status"], "wake_requested")
+        self.hass.services.async_call.assert_awaited_once_with(
+            "androidtv", "adb_command",
+            {"entity_id": "media_player.tv", "command": "input keyevent KEYCODE_WAKEUP && printf 'ok\\n'"},
+            blocking=True, return_response=True, context=context.context,
+        )
+        self.hass.services.async_call.reset_mock()
+        self.hass.exposed.remove("media_player.tv")
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={}), context)
+        self.hass.services.async_call.assert_not_awaited()
+        self.hass.exposed.add("media_player.tv")
+        self.hass.services.async_call.return_value = {"adb_response": ""}
+        with self.assertRaises(HAError):
+            await tool.async_call(self.hass, SimpleNamespace(tool_args={}), context)
+
     async def test_adb_standby_and_full_shutdown_send_distinct_commands(self):
         from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
 
@@ -530,6 +680,73 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await async_shutdown_tv(self.hass, "media_player.tv", None)
         self.assertEqual(self.hass.services.async_call.await_count, 2)
 
+    # Simulate requests from separate Assist runs; related: app_tools.py.
+    async def test_adb_shutdown_coalesces_overlapping_assist_requests(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
+
+        first_context = self._llm_context()
+        second_context = SimpleNamespace(assistant="conversation", context=object())
+        self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
+        provider = GoogleTVAppsAPI(self.hass, self.entry)
+        first_instance = await provider.async_get_api_instance(first_context)
+        second_instance = await provider.async_get_api_instance(second_context)
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def adb_reply(_domain, _service, data, **_kwargs):
+            if "--longpress KEYCODE_POWER" in data["command"]:
+                started.set()
+                await finish.wait()
+                return {"adb_response": self._shutdown_dialog()}
+            self.assertIn("KEYCODE_DPAD_CENTER", data["command"])
+            self.states["media_player.tv"].state = "unavailable"
+            return {"adb_response": "shutdown_dialog_confirmed"}
+
+        self.hass.services.async_call.side_effect = adb_reply
+        tool_input = SimpleNamespace(tool_args={})
+        first = asyncio.create_task(first_instance.tools[-1].async_call(self.hass, tool_input, first_context))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        second = asyncio.create_task(second_instance.tools[-1].async_call(self.hass, tool_input, second_context))
+        await asyncio.sleep(0)
+        finish.set()
+        accepted, duplicate = await asyncio.gather(first, second)
+        self.assertEqual(accepted.data["status"], "shutdown_requested")
+        self.assertEqual(duplicate.data, {"status": "shutdown_already_requested", "entity_id": "media_player.tv"})
+        self.assertEqual(self.hass.services.async_call.await_count, 2)
+
+        self.states["media_player.tv"].state = "idle"
+        fresh = await first_instance.tools[-1].async_call(self.hass, tool_input, first_context)
+        self.assertEqual(fresh.data["status"], "shutdown_requested")
+        self.assertEqual(self.hass.services.async_call.await_count, 4)
+
+    async def test_adb_shutdown_does_not_coalesce_after_a_failed_attempt(self):
+        from custom_components.assist_google_tv.app_tools import GoogleTVAppsAPI
+
+        context = self._llm_context()
+        self.entry.options.update({"tv_method": "adb", "tv_entity_id": "media_player.tv", "tv_apps": "[]"})
+        instance = await GoogleTVAppsAPI(self.hass, self.entry).async_get_api_instance(context)
+        tool = instance.tools[-1]
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def attempt(_hass, _entity_id, _context):
+            if not started.is_set():
+                started.set()
+                await finish.wait()
+                raise HAError("The first ADB command failed")
+
+        with patch("custom_components.assist_google_tv.app_tools.async_shutdown_tv", side_effect=attempt) as shutdown:
+            tool_input = SimpleNamespace(tool_args={})
+            first = asyncio.create_task(tool.async_call(self.hass, tool_input, context))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            second = asyncio.create_task(tool.async_call(self.hass, tool_input, context))
+            await asyncio.sleep(0)
+            finish.set()
+            failed, retry = await asyncio.gather(first, second, return_exceptions=True)
+        self.assertIsInstance(failed, HAError)
+        self.assertEqual(retry.data["status"], "shutdown_requested")
+        self.assertEqual(shutdown.await_count, 2)
+
     async def test_adb_options_discover_and_save_the_broadcast_input(self):
         context = self._llm_context()
         options = flows.YouTubeOptionsFlowHandler(self.entry)
@@ -547,6 +764,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_netflix_assist_provider_is_separate_and_needs_no_youtube_key(self):
         context = self._llm_context()
+        self.hass.exposed.add("remote.tv")
         self.states["remote.tv"] = SimpleNamespace(
             entity_id="remote.tv", state="on", attributes={"friendly_name": "Living room TV"},
         )
@@ -573,6 +791,90 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await integration.async_setup(self.hass, {})
         self.assertEqual(len(self.hass.services.actions), 6)
 
+    # Exercise user and automation contexts through registered actions; related: services.py and llm.py.
+    def _set_playback_user(self, *allowed):
+        self.hass.services.context = SimpleNamespace(user_id="viewer")
+        user = SimpleNamespace(
+            is_active=True,
+            permissions=SimpleNamespace(check_entity=lambda entity, policy: policy == "control" and entity in allowed),
+        )
+        self.hass.auth = SimpleNamespace(async_get_user=AsyncMock(return_value=user))
+        return user
+
+    async def test_playback_denies_targets_before_lookup_or_device_control(self):
+        self.hass.data[services.DOMAIN]["playback_mode"] = "cast_fallback"
+        self._set_playback_user()
+        with patch.object(services, "_async_youtube_request", AsyncMock(return_value={})) as youtube, \
+                patch.object(services, "_async_netflix_title_id", AsyncMock(return_value="123")) as netflix, \
+                patch.object(services, "_async_netflix_is_movie", AsyncMock(return_value=False)):
+            for action, entity in (
+                ("youtube_search_play", "media_player.tv"),
+                ("youtube_search_play", "remote.tv"),
+                ("netflix_play", "remote.tv"),
+            ):
+                with self.subTest(action=action, entity=entity):
+                    with self.assertRaises(Unauthorized) as denied:
+                        await self.hass.services.invoke(action, {"query": "music", "entity_id": entity})
+                    self.assertIs(denied.exception.context, self.hass.services.context)
+                    self.assertEqual(denied.exception.entity_id, entity)
+                    self.assertEqual(denied.exception.permission, "control")
+            youtube.assert_not_awaited()
+            netflix.assert_not_awaited()
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_playback_rejects_inactive_and_unknown_users(self):
+        user = self._set_playback_user("media_player.tv")
+        user.is_active = False
+        data = {"video": "dQw4w9WgXcQ", "entity_id": "media_player.tv"}
+        with self.assertRaises(Unauthorized):
+            await self.hass.services.invoke("youtube_search_play", data)
+        self.hass.auth.async_get_user.return_value = None
+        with self.assertRaises(UnknownUser):
+            await self.hass.services.invoke("youtube_search_play", data)
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_playback_checks_fallback_and_queue_before_remote_launch(self):
+        runtime = self.hass.data[services.DOMAIN]
+        runtime["playback_mode"] = "youtube_app_fallback"
+        await runtime[playlist_store.DATA_PLAYLIST_STORE].async_merge(
+            "music", [{"videoId": "dQw4w9WgXcQ"}, {"videoId": "jNQXAC9IVRw"}],
+        )
+        self._set_playback_user("remote.tv")
+        targets = {"entity_id": "remote.tv", "cast_entity_id": "media_player.tv"}
+        for action, data in (
+            ("youtube_search_play", {"video": "dQw4w9WgXcQ", **targets}),
+            ("youtube_playlist_play", {"playlist_id": "music", **targets}),
+            ("youtube_playlist_play", {"playlist_id": "music", "entity_id": "media_player.tv"}),
+        ):
+            with self.subTest(action=action, data=data):
+                with self.assertRaises(Unauthorized) as denied:
+                    await self.hass.services.invoke(action, data)
+                self.assertEqual(denied.exception.entity_id, "media_player.tv")
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_playback_never_falls_back_after_remote_permission_denial(self):
+        self._set_playback_user("remote.tv", "media_player.tv")
+        self.hass.data[services.DOMAIN]["playback_mode"] = "cast_fallback"
+        self.hass.services.async_call.side_effect = [Unauthorized(context=self.hass.services.context), None]
+        with self.assertRaises(Unauthorized):
+            await self.hass.services.invoke("youtube_search_play", {
+                "video": "dQw4w9WgXcQ", "entity_id": "remote.tv", "cast_entity_id": "media_player.tv",
+            })
+        self.hass.services.async_call.assert_awaited_once()
+
+    async def test_playback_checks_configured_screensaver_target_before_back(self):
+        self.entity_entries["media_player.tv"].device_id = "living"
+        self.entity_entries["media_player.android_tv"] = SimpleNamespace(platform="androidtv", device_id="living")
+        self._set_playback_user("media_player.tv")
+        self.hass.data[services.DOMAIN].update(tv_method="adb", tv_entity_id="media_player.android_tv")
+        self.states["media_player.android_tv"] = SimpleNamespace(attributes={"app_id": "com.android.dreams.basic"})
+        with self.assertRaises(Unauthorized) as denied:
+            await self.hass.services.invoke("youtube_search_play", {
+                "video": "dQw4w9WgXcQ", "entity_id": "media_player.tv",
+            })
+        self.assertEqual(denied.exception.entity_id, "media_player.android_tv")
+        self.hass.services.async_call.assert_not_awaited()
+
     async def test_netflix_play_resolves_episode_and_sends_app_link(self):
         with patch.object(services, "_async_netflix_title_id", AsyncMock(return_value="81726714")), \
                 patch.object(services, "_async_netflix_episode_id", AsyncMock(return_value="82656797")):
@@ -583,10 +885,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "remote", "turn_on", {
                 "entity_id": "remote.tv",
                 "activity": "https://www.netflix.com/watch/82656797?source=30",
-            }, blocking=True,
+            }, blocking=True, context=self.hass.services.context,
         )
 
     async def test_netflix_play_dismisses_foreground_screensaver_before_launch(self):
+        self._set_playback_user("remote.tv")
         self.states["remote.tv"] = SimpleNamespace(
             entity_id="remote.tv", state="on",
             attributes={"current_activity": "com.google.android.apps.tv.dreamx/.service.Backdrop"},
@@ -601,11 +904,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             [
                 call("remote", "send_command", {
                     "entity_id": "remote.tv", "command": "BACK",
-                }, blocking=True),
+                }, blocking=True, context=self.hass.services.context),
                 call("remote", "turn_on", {
                     "entity_id": "remote.tv",
                     "activity": "https://www.netflix.com/watch/81161626?source=30",
-                }, blocking=True),
+                }, blocking=True, context=self.hass.services.context),
             ],
         )
 
@@ -615,21 +918,44 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             entity_id="remote.tv", state="on",
             attributes={"current_activity": "com.google.android.backdrop/.Backdrop"},
         )
-        await services._async_play_video(self.hass, "dQw4w9WgXcQ", "remote.tv")
+        self._set_playback_user("remote.tv")
+        await self.hass.services.invoke("youtube_search_play", {
+            "video": "dQw4w9WgXcQ", "entity_id": "remote.tv",
+        })
         self.assertEqual(
             self.hass.services.async_call.await_args_list,
             [
                 call("remote", "send_command", {
                     "entity_id": "remote.tv", "command": "BACK",
-                }, blocking=True),
+                }, blocking=True, context=self.hass.services.context),
                 call("remote", "turn_on", {
                     "entity_id": "remote.tv",
                     "activity": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                }, blocking=True),
+                }, blocking=True, context=self.hass.services.context),
             ],
         )
 
+    # Check Cast controller identity independently of friendly names; related: services.py.
+    async def test_cast_skips_unrelated_or_unlinked_screensaver(self):
+        self.hass.data[services.DOMAIN].update(tv_method="remote", tv_entity_id="remote.tv")
+        self.states["remote.tv"] = SimpleNamespace(attributes={"current_activity": "com.google.android.backdrop"})
+        self._set_playback_user("media_player.tv")
+        for player, controller in (("bedroom", "living"), (None, None), ("bedroom", None), (None, "living")):
+            with self.subTest(player=player, controller=controller):
+                self.entity_entries["media_player.tv"].device_id = player
+                self.entity_entries["remote.tv"].device_id = controller
+                self.hass.services.async_call.reset_mock()
+                await self.hass.services.invoke("youtube_search_play", {
+                    "video": "dQw4w9WgXcQ", "entity_id": "media_player.tv",
+                })
+                self.hass.services.async_call.assert_awaited_once()
+                sent = self.hass.services.async_call.await_args
+                self.assertEqual(sent.args[:2], ("media_player", "play_media"))
+                self.assertEqual(sent.args[2]["entity_id"], "media_player.tv")
+
     async def test_cast_play_dismisses_configured_adb_screensaver_first(self):
+        self.entity_entries["media_player.tv"].device_id = "living"
+        self.entity_entries["media_player.android_tv"] = SimpleNamespace(platform="androidtv", device_id="living")
         self.hass.data[services.DOMAIN].update({
             services.CONF_PLAYBACK_MODE: "cast",
             "tv_method": "adb",
@@ -639,18 +965,21 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             entity_id="media_player.android_tv", state="idle",
             attributes={"app_id": "com.android.dreams.basic"},
         )
-        await services._async_play_video(self.hass, "dQw4w9WgXcQ", "media_player.tv")
+        self._set_playback_user("media_player.tv", "media_player.android_tv")
+        await self.hass.services.invoke("youtube_search_play", {
+            "video": "dQw4w9WgXcQ", "entity_id": "media_player.tv",
+        })
         self.assertEqual(
             self.hass.services.async_call.await_args_list,
             [
                 call("androidtv", "adb_command", {
                     "entity_id": "media_player.android_tv", "command": "BACK",
-                }, blocking=True),
+                }, blocking=True, context=self.hass.services.context),
                 call("media_player", "play_media", {
                     "entity_id": "media_player.tv",
                     "media_content_type": "cast",
                     "media_content_id": '{"app_name": "youtube", "media_id": "dQw4w9WgXcQ"}',
-                }, blocking=True),
+                }, blocking=True, context=self.hass.services.context),
             ],
         )
 
@@ -664,7 +993,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "remote", "turn_on", {
                 "entity_id": "remote.tv",
                 "activity": "https://www.netflix.com/watch/81161626?source=30",
-            }, blocking=True,
+            }, blocking=True, context=self.hass.services.context,
         )
 
     async def test_netflix_series_without_episode_opens_title_page(self):
@@ -677,7 +1006,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "remote", "turn_on", {
                 "entity_id": "remote.tv",
                 "activity": "https://www.netflix.com/title/81726714?source=30",
-            }, blocking=True,
+            }, blocking=True, context=self.hass.services.context,
         )
 
     async def test_netflix_title_kind_reads_top_level_video_metadata(self):
@@ -731,7 +1060,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "remote", "turn_on", {
                 "entity_id": "remote.tv",
                 "activity": "https://www.netflix.com/watch/203?source=30",
-            }, blocking=True,
+            }, blocking=True, context=self.hass.services.context,
         )
 
     async def test_netflix_latest_rejects_empty_episode_list(self):
@@ -794,11 +1123,12 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "remote", "turn_on", {
                 "entity_id": "remote.tv",
                 "activity": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            }, blocking=True,
+            }, blocking=True, context=self.hass.services.context,
         )
 
     async def test_app_link_assist_lists_only_android_tv_remote(self):
         context = self._llm_context()
+        self.hass.exposed.add("remote.tv")
         self.hass.data[services.DOMAIN]["playback_mode"] = "youtube_app_fallback"
         self.states["remote.tv"] = SimpleNamespace(
             entity_id="remote.tv", state="on", attributes={"friendly_name": "Google TV"},
@@ -818,10 +1148,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "remote", "turn_on", {
                 "entity_id": "remote.tv",
                 "activity": "vnd.youtube.launch://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            }, blocking=True,
+            }, blocking=True, context=self.hass.services.context,
         )
 
     async def test_smarttube_cast_fallback_runs_after_app_link_error(self):
+        self._set_playback_user("remote.tv", "media_player.tv")
         self.hass.data[services.DOMAIN]["playback_mode"] = "cast_fallback"
         self.hass.services.async_call.side_effect = [HAError("link could not be opened"), None]
         with patch.object(services, "_async_youtube_request", AsyncMock()) as request:
@@ -832,6 +1163,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         request.assert_not_awaited()
         self.assertEqual(self.hass.services.async_call.await_count, 2)
         first, second = self.hass.services.async_call.await_args_list
+        self.assertIs(first.kwargs["context"], self.hass.services.context)
+        self.assertIs(second.kwargs["context"], self.hass.services.context)
         self.assertEqual(first.args[:2], ("remote", "turn_on"))
         self.assertEqual(first.args[2]["activity"], "vnd.youtube.launch://www.youtube.com/watch?v=dQw4w9WgXcQ")
         self.assertEqual(second.args[:2], ("media_player", "play_media"))
@@ -893,6 +1226,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         })
 
     async def test_youtube_playlist_url_starts_first_smarttube_item(self):
+        self._set_playback_user("remote.tv", "media_player.tv")
         self.hass.data[services.DOMAIN]["playback_mode"] = "smarttube_fallback"
         with patch.object(services, "_async_youtube_request", AsyncMock(return_value={
             "items": [{"contentDetails": {"videoId": "dQw4w9WgXcQ"}}],
@@ -903,6 +1237,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             })
         sleep.assert_awaited_once_with(2)
         launch, select = self.hass.services.async_call.await_args_list
+        self.assertIs(launch.kwargs["context"], self.hass.services.context)
+        self.assertIs(select.kwargs["context"], self.hass.services.context)
         self.assertEqual(launch.args[2]["activity"],
                          "vnd.youtube.launch://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890")
         self.assertEqual(select.args[:2], ("remote", "send_command"))
@@ -954,6 +1290,37 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.services.invoke("youtube_playlist_delete", {"id": "my-list"})
         self.assertFalse(self.states)
 
+    # Reject ambiguous IDs before metadata requests or mutations; related: services.py and playlist_store.py.
+    async def test_playlist_invalid_ids_cannot_modify_other_playlists(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        await repo.async_merge("music", [{"videoId": "dQw4w9WgXcQ"}])
+        before = repo.store.path.read_bytes()
+        with patch.object(services, "_async_youtube_request", AsyncMock(return_value={"items": []})) as lookup:
+            for name in ("music!", "music_", "_music", "my__music", "my  music", "___", " "):
+                with self.subTest(name=name), self.assertRaises(HAError):
+                    await self.hass.services.invoke("youtube_playlist_save", {
+                        "playlist_id": name, "video_ids": ["jNQXAC9IVRw"],
+                    })
+            lookup.assert_not_awaited()
+        for action, data in (
+            ("youtube_playlist_delete", {"id": "music!"}),
+            ("youtube_playlist_list", {"playlist_id": "music!"}),
+            ("youtube_playlist_play", {"playlist_id": "music!", "entity_id": "media_player.tv"}),
+        ):
+            with self.subTest(action=action), self.assertRaises(HAError):
+                await self.hass.services.invoke(action, data)
+        self.assertEqual(repo.store.path.read_bytes(), before)
+        self.assertEqual(set(self.states), {"youtube_content_search.playlist_music"})
+        self.hass.services.async_call.assert_not_awaited()
+
+    async def test_playlist_store_rejects_invalid_ids_before_write(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        for name in ("bad_", "_bad", "bad__name", "Bad", "bad-name", ""):
+            with self.subTest(name=name), self.assertRaises(HAError):
+                await repo.async_merge(name, [{"videoId": "dQw4w9WgXcQ"}])
+        self.assertFalse(repo.store.path.exists())
+        self.assertFalse(self.states)
+
     async def test_playlist_state_id_is_valid_for_rescene(self):
         with patch.object(services, "_async_youtube_request", AsyncMock(return_value={"items": []})):
             await self.hass.services.invoke(
@@ -1000,7 +1367,37 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, {"app_name": "youtube", "media_id": "dQw4w9WgXcQ"})
         self.assertEqual(second, {"app_name": "youtube", "media_id": "jNQXAC9IVRw", "enqueue": True})
 
+    # Keep queueing without further Remote commands after Cast takes over; related: services.py.
+    async def test_playlist_play_smarttube_failure_queues_on_cast_without_remote_keys(self):
+        self._set_playback_user("remote.tv", "media_player.tv")
+        runtime = self.hass.data[services.DOMAIN]
+        runtime["playback_mode"] = "smarttube_fallback"
+        ids = ["dQw4w9WgXcQ", "jNQXAC9IVRw", "abcdefghijk"]
+        await runtime[playlist_store.DATA_PLAYLIST_STORE].async_merge(
+            "music", [{"videoId": video} for video in ids],
+        )
+        async def dispatch(domain, service, data, **kwargs):
+            if domain == "remote":
+                raise HAError("Remote offline")
+
+        self.hass.services.async_call.side_effect = dispatch
+        with patch.object(services.asyncio, "sleep", AsyncMock()) as sleep:
+            await self.hass.services.invoke("youtube_playlist_play", {
+                "playlist_id": "music", "entity_id": "remote.tv", "cast_entity_id": "media_player.tv",
+            })
+        sleep.assert_not_awaited()
+        launch, *casts = self.hass.services.async_call.await_args_list
+        self.assertEqual(launch.args[:2], ("remote", "turn_on"))
+        for index, (video, invocation) in enumerate(zip(ids, casts, strict=True)):
+            self.assertEqual(invocation.args[:2], ("media_player", "play_media"))
+            self.assertEqual(invocation.args[2]["entity_id"], "media_player.tv")
+            self.assertIs(invocation.kwargs["context"], self.hass.services.context)
+            payload = json.loads(invocation.args[2]["media_content_id"])
+            self.assertEqual(payload["media_id"], video)
+            self.assertEqual(payload.get("enqueue", False), index > 0)
+
     async def test_playlist_play_starts_remote_then_queues_remaining_cast_videos(self):
+        self._set_playback_user("remote.tv", "media_player.tv")
         playlists = self.hass.data[services.DOMAIN][playlist_store.DATA_PLAYLIST_STORE]
         await playlists.async_merge("music", [
             {"videoId": "dQw4w9WgXcQ", "title": "First"},
@@ -1012,6 +1409,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "cast_entity_id": "media_player.tv",
         })
         calls = self.hass.services.async_call.call_args_list
+        for invocation in calls:
+            self.assertIs(invocation.kwargs["context"], self.hass.services.context)
         self.assertEqual(calls[0].args[:2], ("remote", "turn_on"))
         self.assertEqual(calls[0].args[2]["activity"], "vnd.youtube.launch://www.youtube.com/watch?v=dQw4w9WgXcQ")
         self.assertEqual(calls[1].args[:2], ("remote", "send_command"))
@@ -1239,9 +1638,61 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "dQw4w9WgXcQ",
         )
 
+    # Restore old IDs without overwriting valid IDs or changing video order; related: playlist_store.py.
+    async def test_playlist_id_recovery_preserves_collisions_and_survives_restart(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        first = {"videoId": "dQw4w9WgXcQ", "title": "First"}
+        second = {"videoId": "jNQXAC9IVRw", "title": "Second"}
+        await repo.store.async_save({"playlists": {
+            "music_": [second, first], "_music": [first, second], "music": [first],
+            "music_2": [second], "my__list": [first], "___": [],
+        }})
+        await self._restart()
+        expected = {
+            "music_3": [second, first], "music_4": [first, second], "music": [first],
+            "music_2": [second], "my_list": [first], "recovered": [],
+        }
+        self.assertEqual(await repo.store.async_load(), {"playlists": expected})
+        self.assertEqual(set(self.states), {playlist_store.PLAYLIST_ENTITY_PREFIX + name for name in expected})
+        for name, videos in expected.items():
+            self.assertEqual(json.loads(self.states[playlist_store.PLAYLIST_ENTITY_PREFIX + name].attributes["data"]), videos)
+        with patch.object(FileStore, "async_save", AsyncMock()) as save:
+            await self._restart()
+            save.assert_not_awaited()
+        details = await self.hass.services.invoke("youtube_playlist_list", {"playlist_id": "music_3"})
+        self.assertEqual([v["title"] for v in details["videos"]], ["Second", "First"])
+        await self.hass.services.invoke("youtube_playlist_delete", {"id": "music_3"})
+        await self._restart()
+        del expected["music_3"]
+        self.assertEqual(await repo.store.async_load(), {"playlists": expected})
+
+    async def test_playlist_id_recovery_on_legacy_import(self):
+        await integration.async_unload_entry(self.hass, self.entry)
+        for name, video in (("_music", "dQw4w9WgXcQ"), ("music", "jNQXAC9IVRw")):
+            self.hass.states.async_set("youtube_content_search._playlist_" + name, "on", {
+                "data": json.dumps([{"videoId": video}]),
+            })
+        await integration.async_setup_entry(self.hass, self.entry)
+        self.assertEqual(set(self.states), {"youtube_content_search.playlist_music", "youtube_content_search.playlist_music_2"})
+        await self._restart()
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        self.assertEqual(await repo.async_snapshot(), {
+            "music": [{"videoId": "jNQXAC9IVRw"}], "music_2": [{"videoId": "dQw4w9WgXcQ"}],
+        })
+
+    async def test_playlist_id_recovery_failed_write_does_not_publish(self):
+        repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
+        original = {"playlists": {"music_": [{"videoId": "dQw4w9WgXcQ"}]}}
+        await repo.store.async_save(original)
+        with patch.object(FileStore, "async_save", AsyncMock()):
+            with self.assertRaises(HAError):
+                await self._restart()
+        self.assertEqual(await repo.store.async_load(), original)
+        self.assertFalse(self.states)
+
     async def test_invalid_storage_not_overwritten(self):
         repo = self.hass.data[services.DOMAIN][services.DATA_PLAYLIST_STORE]
-        await repo.store.async_save({"playlists": {"music": "invalid"}})
+        await repo.store.async_save({"playlists": {"needs_repair_": [], "music": "invalid"}})
         before = repo.store.path.read_bytes()
         with self.assertRaises(HAError):
             await self._restart()

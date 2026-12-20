@@ -96,9 +96,8 @@ class GoogleTVAppTool(llm.Tool):
                     raise ServiceValidationError("Invalid Google TV app launch value")
                 if not hass.services.has_service("media_player", "select_source"):
                     raise ServiceValidationError("Android TV ADB service is unavailable")
-                available = state.attributes.get("source_list")
-                if isinstance(available, list) and available and source not in available:
-                    raise ServiceValidationError("Configured app is not listed by the TV")
+                # ADB source_list can contain display names or running apps rather than package IDs.
+                # Related files: config_flow.py, tests/test_service_only.py.
                 if not hass.services.has_service("androidtv", "adb_command"):
                     raise ServiceValidationError("Android TV ADB service is unavailable")
                 await hass.services.async_call(
@@ -251,19 +250,25 @@ class GoogleTVADBTool(llm.Tool):
             user = await hass.auth.async_get_user(user_id)
             if user is None or not user.is_active or not user.permissions.check_entity(entity_id, POLICY_CONTROL):
                 raise ServiceValidationError("Google TV control is not allowed")
-        async with self._lock:
-            state = hass.states.get(entity_id)
-            if state is None or state.state in ("unknown", "unavailable"):
-                raise ServiceValidationError("Google TV entity is unavailable")
-            try:
-                result = await self._async_execute(hass, entity_id, context, settings, args)
-            except ServiceValidationError:
-                raise
-            except Exception:
-                _LOGGER.debug("ADB TV control %s failed for %s", self.name, entity_id, exc_info=True)
-                raise HomeAssistantError("The ADB TV action could not be verified") from None
+        try:
+            result = await self._async_control(hass, entity_id, context, settings, args)
+        except ServiceValidationError:
+            raise
+        except Exception:
+            _LOGGER.debug("ADB TV control %s failed for %s", self.name, entity_id, exc_info=True)
+            raise HomeAssistantError("The ADB TV action could not be verified") from None
         result["entity_id"] = entity_id
         return llm.ToolResult(data=result) if hasattr(llm, "ToolResult") else result
+
+    async def _async_control(self, hass, entity_id, context, settings, args):
+        async with self._lock:
+            return await self._async_execute_available(hass, entity_id, context, settings, args)
+
+    async def _async_execute_available(self, hass, entity_id, context, settings, args):
+        state = hass.states.get(entity_id)
+        if state is None or state.state in ("unknown", "unavailable"):
+            raise ServiceValidationError("Google TV entity is unavailable")
+        return await self._async_execute(hass, entity_id, context, settings, args)
 
 
 class GoogleTVInputTool(GoogleTVADBTool):
@@ -285,6 +290,18 @@ class GoogleTVInputTool(GoogleTVADBTool):
         return {"status": "input_selected", "input": target}
 
 
+# Wake the configured ADB TV using the same authorization and lock as standby.
+# Related files: adb_tv.py, tests/test_service_only.py.
+class GoogleTVTurnOnTool(GoogleTVADBTool):
+    name = f"{DOMAIN}__turn_on_tv"
+    title = "Google TV 켜기"
+    description = "Wake the configured Google TV from standby using ADB."
+
+    async def _async_execute(self, hass, entity_id, context, settings, args):
+        await async_adb_keys(hass, entity_id, context, "WAKEUP")
+        return {"status": "wake_requested"}
+
+
 class GoogleTVTurnOffTool(GoogleTVADBTool):
     name = f"{DOMAIN}__turn_off_tv"
     title = "Google TV 끄기"
@@ -300,10 +317,25 @@ class GoogleTVShutdownTool(GoogleTVADBTool):
     title = "Google TV 완전 종료"
     description = (
         "Shut down the TV system completely. Use only for explicit requests such as "
-        "'TV 완전히 꺼 줘' or 'Shut down the TV completely'. The ADB connection will close."
+        "'TV 완전히 꺼 줘' or 'Shut down the TV completely'. The ADB connection will close. "
+        "If the result is shutdown_already_requested, say that the shutdown has already been requested."
     )
     if hasattr(llm, "ToolAnnotations"):
         annotations = llm.ToolAnnotations(read_only=False, destructive=True, idempotent=True, open_world=False)
+
+    # Coalesce overlapping requests after authorization; related: adb_tv.py and test_service_only.py.
+    def __init__(self, entry, lock: asyncio.Lock):
+        super().__init__(entry, lock)
+        self._completed_shutdowns: dict[str, object] = {}
+
+    async def _async_control(self, hass, entity_id, context, settings, args):
+        previous = self._completed_shutdowns.get(entity_id)
+        async with self._lock:
+            if self._completed_shutdowns.get(entity_id) is not previous:
+                return {"status": "shutdown_already_requested"}
+            result = await self._async_execute_available(hass, entity_id, context, settings, args)
+            self._completed_shutdowns[entity_id] = object()
+            return result
 
     async def _async_execute(self, hass, entity_id, context, settings, args):
         await async_shutdown_tv(hass, entity_id, context)
@@ -317,6 +349,7 @@ class GoogleTVAppsAPI(llm.API):
         super().__init__(hass=hass, id=f"{DOMAIN}_apps", name="Assist Google TV (App Launch)")
         self._entry = entry
         self._adb_lock = asyncio.Lock()
+        self._shutdown_tool = GoogleTVShutdownTool(entry, self._adb_lock)
 
     async def async_get_api_instance(self, llm_context):
         method, entity_id, apps = _settings(self._entry)
@@ -332,8 +365,11 @@ class GoogleTVAppsAPI(llm.API):
             # Tool descriptions and app enums carry routing rules; related: tests/test_service_only.py.
             prompt = "A successful response confirms only that a request was sent."
             if method == "adb":
-                tools.extend(tool(self._entry, self._adb_lock) for tool in (
-                    GoogleTVInputTool, GoogleTVTurnOffTool, GoogleTVShutdownTool,
+                tools.extend((
+                    GoogleTVInputTool(self._entry, self._adb_lock),
+                    GoogleTVTurnOnTool(self._entry, self._adb_lock),
+                    GoogleTVTurnOffTool(self._entry, self._adb_lock),
+                    self._shutdown_tool,
                 ))
                 prompt += (
                     " Never turn off the TV to close an app. Input selection verifies the active input."
